@@ -301,6 +301,20 @@ fn a_login_since_the_last_export_shows_whatever_the_file_times_say() {
 }
 
 #[test]
+fn a_session_with_claude_config_dir_set_to_the_default_dir_gets_no_export() {
+    // Claude Code keeps an explicitly set `CLAUDE_CONFIG_DIR`'s login
+    // apart (`<dir>/.claude.json`, its own Keychain entry), even when it is
+    // ~/.claude: its numbers may not be ~/.claude.json's account.
+    let sb = sandbox();
+    render(&sb, Some(".claude"), &status(), "022");
+    assert!(sb.exists(".mcc/state/default/usage.json"), "still cached");
+    assert!(!sb.exists(&export_rel("default")));
+    // Unset, as Claude Code started plainly: written.
+    render(&sb, None, &status(), "022");
+    assert_eq!(export(&sb, "default")["account_uuid"], ACCOUNT_UUID);
+}
+
+#[test]
 fn a_directory_mcc_no_longer_manages_gets_no_export() {
     // A deleted profile's session still running: its directory is under
     // ~/.mcc/profiles but no longer registered.

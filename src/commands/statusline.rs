@@ -84,6 +84,13 @@ pub fn render(paths: &Paths, prefix: bool) -> Result<()> {
     let cfg = Config::load(&paths.config_file).unwrap_or_default();
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR");
     let profile = profile_for(paths, &cfg, config_dir.as_deref());
+    // `CLAUDE_CONFIG_DIR` set to the default dir: Claude Code keeps that
+    // session's login apart (its state in `<dir>/.claude.json`, its own
+    // Keychain entry), not the `~/.claude.json` account the default
+    // profile's export names, so its numbers may be another account's: no
+    // export (#152). Its cache is still written.
+    let own_login = config_dir.as_deref().is_some_and(|d| !d.is_empty())
+        && profile.as_deref() == Some(DEFAULT_PROFILE);
 
     if let Some(name) = &profile
         && let Ok(status) = serde_json::from_slice::<Value>(&input)
@@ -95,11 +102,13 @@ pub fn render(paths: &Paths, prefix: bool) -> Result<()> {
             // cached nor exported under the new one (#152).
             let skip = crate::usage_export::predates_switch(paths, name, &status, now);
             // Best effort: a full disk must not blank the status line.
-            if !skip && write_json(&paths.profile_state_dir(name).join(USAGE_FILE), &usage).is_ok()
+            if !skip
+                && write_json(&paths.profile_state_dir(name).join(USAGE_FILE), &usage).is_ok()
+                && !own_login
             {
                 // The public export other apps read (#152).
                 let source = crate::usage_export::Source::Statusline;
-                let _ = crate::usage_export::write(paths, &cfg, name, &usage, source, now);
+                let _ = crate::usage_export::write(paths, &cfg, name, &usage, source, now, None);
             }
         } else if cfg.profiles.get(name).is_some_and(|p| p.is_api_key()) {
             // An API key has no rate limits: its session's cost instead (#132).

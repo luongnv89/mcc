@@ -20,11 +20,22 @@
 //! atomic write. After `mcc default` changed a profile's account, the shim
 //! also checks when the session started ([`predates_switch`]). It never
 //! logs, and the callers ignore its errors. Whenever the identity is in
-//! doubt, no export is written: the one there stays.
+//! doubt, no export is written: the one there stays. So a session whose
+//! `CLAUDE_CONFIG_DIR` is set to the default dir gets none (its cache
+//! still): Claude Code keeps that login apart from `~/.claude.json`'s.
+//!
+//! `mcc usage --all` and the `--remote` merge get their numbers seconds or
+//! minutes before they write them (a token refresh, an SSH fan-out). So
+//! they take a [`Lookup`] first, recording each profile's account, and
+//! write an export only for a profile whose account is still that one and
+//! wasn't switched since: a `mcc default`, `mcc login` or in-session
+//! `/login` meanwhile would otherwise pair one account's numbers with
+//! another's identity.
 //!
 //! The contract (README, `docs/mcc-usage-1.schema.json`): fields are only
 //! ever added; a change that breaks readers bumps the `schema` major.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -396,9 +407,12 @@ fn exported(paths: &Paths, cfg: &Config, alias: &str) -> bool {
 /// no longer manages (a deleted profile's session still running) nor for
 /// an API-key profile (the default one included). Nothing either when its
 /// identity is in doubt ([`identity`]): a wrong identity is worse than an
-/// old file. The status-line shim reuses the identity [`IDENTITY_FILE`]
-/// remembers; the other writers always read the state file. The folders
-/// are made 0755 and the file 0644, written atomically (a temp file,
+/// old file. The status-line shim passes no `lookup` and reuses the
+/// identity [`IDENTITY_FILE`] remembers; the other writers pass the
+/// [`Lookup`] they took before getting the numbers, always read the state
+/// file, and write nothing unless the account is still the one the lookup
+/// started with ([`Lookup::vouches_for`]). The folders are made 0755 and
+/// the file 0644, written atomically (a temp file,
 /// `.<alias>.json.mcc-tmp-<pid>`, renamed over it). Never logs: the
 /// status-line shim calls it.
 pub fn write(
@@ -408,17 +422,72 @@ pub fn write(
     record: &Value,
     source: Source,
     now: DateTime<Utc>,
+    lookup: Option<&Lookup>,
 ) -> Result<()> {
     if !exported(paths, cfg, alias) {
         return Ok(());
     }
-    let Some(identity) = identity(paths, cfg, alias, source == Source::Statusline) else {
+    let remember = source == Source::Statusline && lookup.is_none();
+    let Some(identity) = identity(paths, cfg, alias, remember) else {
         return Ok(());
     };
+    if lookup.is_some_and(|l| !l.vouches_for(paths, alias, &identity)) {
+        return Ok(());
+    }
     let Some(export) = build(alias, &identity, record, source, now) else {
         return Ok(());
     };
     save(paths, &export)
+}
+
+/// What a writer other than the shim knew of each profile's account before
+/// it got that profile's numbers: `mcc usage --all` and the `--remote`
+/// merge take one first, and [`write`] checks it again when it writes,
+/// which may be minutes later (a token refresh, an SSH fan-out).
+#[derive(Debug)]
+pub struct Lookup {
+    /// When it was taken: before any identity was read.
+    at: DateTime<Utc>,
+    /// Each profile's identity then; `None` when it was in doubt.
+    identities: HashMap<String, Option<Identity>>,
+}
+
+impl Lookup {
+    /// Record now, then the identity of each of `aliases` that has an
+    /// export ([`exported`]), read from its state file. Taken before any
+    /// of their numbers are looked up, read or received.
+    pub fn start<'a>(
+        paths: &Paths,
+        cfg: &Config,
+        aliases: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let at = Utc::now();
+        let identities = aliases
+            .into_iter()
+            .filter(|a| exported(paths, cfg, a))
+            .map(|a| (a.to_string(), identity(paths, cfg, a, false)))
+            .collect();
+        Self { at, identities }
+    }
+
+    /// Whether numbers got since this lookup started are `alias`'s account
+    /// `now` (its identity read just now): the lookup knew `alias`, its
+    /// identity was certain then and is the same now, and the account was
+    /// not switched since ([`SWITCHED_FILE`], whose whole seconds are given
+    /// [`SWITCH_MARGIN`]). An account that changed and changed back is the
+    /// same account. `false` whenever it can't tell.
+    fn vouches_for(&self, paths: &Paths, alias: &str, now: &Identity) -> bool {
+        let same = self
+            .identities
+            .get(alias)
+            .and_then(Option::as_ref)
+            .is_some_and(|then| then == now);
+        same && match switched_at(paths, alias) {
+            Switch::Never => true,
+            Switch::At(t) => t + SWITCH_MARGIN <= self.at,
+            Switch::Unknown => false,
+        }
+    }
 }
 
 /// Remove the exports no profile should have: a profile deleted while one
@@ -463,8 +532,10 @@ pub fn prune(paths: &Paths, cfg: &Config) {
 /// (RFC 3339), written by [`mark_switched`].
 pub const SWITCHED_FILE: &str = "account-switched-at";
 
-/// A session must have started this long after the switch to count as
-/// after it: process start times are only as exact as the clock.
+/// A session (or a [`Lookup`]) must have started this long after the
+/// switch to count as after it: process start times are only as exact as
+/// the clock, and the switch is recorded to the whole second, so up to a
+/// second early.
 const SWITCH_MARGIN: chrono::Duration = chrono::Duration::seconds(5);
 
 /// A process this young is the per-refresh one between Claude Code and
@@ -473,10 +544,34 @@ const RECENT: chrono::Duration = chrono::Duration::seconds(5);
 
 /// Record that `alias`'s account changed at `now` (`mcc default`). A
 /// Claude Code session started before then keeps the old account's login,
-/// so the shim writes nothing for it after this ([`predates_switch`]).
+/// so the shim writes nothing for it after this ([`predates_switch`]); nor
+/// does a [`Lookup`] started before then.
 pub fn mark_switched(paths: &Paths, alias: &str, now: DateTime<Utc>) -> Result<()> {
     let path = paths.profile_state_dir(alias).join(SWITCHED_FILE);
     crate::fsutil::write_atomic(&path, format!("{}\n", iso(now)).as_bytes())
+}
+
+/// What [`SWITCHED_FILE`] says of `alias`'s last account switch.
+enum Switch {
+    /// No marker: the account never switched (one failed `open`).
+    Never,
+    /// At this time, to the whole second.
+    At(DateTime<Utc>),
+    /// A marker that can't be read or parsed: in doubt.
+    Unknown,
+}
+
+/// `alias`'s [`SWITCHED_FILE`], read for [`predates_switch`] (the shim) and
+/// [`Lookup::vouches_for`] (the other writers).
+fn switched_at(paths: &Paths, alias: &str) -> Switch {
+    match std::fs::read_to_string(paths.profile_state_dir(alias).join(SWITCHED_FILE)) {
+        Ok(s) => match DateTime::parse_from_rfc3339(s.trim()) {
+            Ok(t) => Switch::At(t.with_timezone(&Utc)),
+            Err(_) => Switch::Unknown,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Switch::Never,
+        Err(_) => Switch::Unknown,
+    }
 }
 
 /// Whether the session that sent `status` may have started before
@@ -490,14 +585,10 @@ pub fn mark_switched(paths: &Paths, alias: &str, now: DateTime<Utc>) -> Result<(
 /// status gives it. Each can only err towards an earlier start, so towards
 /// skipping.
 pub fn predates_switch(paths: &Paths, alias: &str, status: &Value, now: DateTime<Utc>) -> bool {
-    let switched = match std::fs::read_to_string(paths.profile_state_dir(alias).join(SWITCHED_FILE))
-    {
-        Ok(s) => match DateTime::parse_from_rfc3339(s.trim()) {
-            Ok(t) => t.with_timezone(&Utc),
-            Err(_) => return true,
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
+    let switched = match switched_at(paths, alias) {
+        Switch::Never => return false,
+        Switch::At(t) => t,
+        Switch::Unknown => return true,
     };
     let Some(process) = session_process_start(now) else {
         return true;
@@ -1023,6 +1114,84 @@ mod tests {
         // A marker that can't be read: in doubt.
         std::fs::write(&marker, "garbage").unwrap();
         assert!(predates_switch(&paths, "work", &status, now));
+    }
+
+    #[test]
+    fn a_lookup_writes_nothing_once_the_account_changed_during_it() {
+        // `mcc usage --all` / `--remote`: the numbers were got after the
+        // lookup started, the export written later. A login or a switch in
+        // between must not pair the old account's numbers with the new
+        // account's identity.
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let now = Utc::now();
+        let record = json!({
+            "updated_at": iso(now),
+            "seven_day": {"used_percentage": 30, "resets_at": (now + chrono::Duration::days(2)).timestamp()},
+        });
+        let out = path(&paths, "default");
+        let write_live = |l: &Lookup| {
+            write(&paths, &cfg, "default", &record, Source::Live, now, Some(l)).unwrap();
+        };
+        let exported_account = || {
+            let e: Export = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+            e.account_uuid
+        };
+
+        // Signed in to B while A's numbers were looked up: nothing.
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        std::fs::write(&paths.default_json, ACC_B).unwrap();
+        write_live(&lookup);
+        assert!(!out.exists(), "A's numbers under B's identity");
+        // An alias the lookup didn't take: nothing.
+        let none = Lookup::start(&paths, &cfg, []);
+        write_live(&none);
+        assert!(!out.exists());
+        // The same account throughout: written.
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        write_live(&lookup);
+        assert_eq!(exported_account().as_deref(), Some("acc-bbbb"));
+
+        // Switched after the lookup started (`mcc default`), even back to
+        // the same account: nothing.
+        std::fs::remove_file(&out).unwrap();
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        mark_switched(&paths, "default", lookup.at + chrono::Duration::seconds(10)).unwrap();
+        write_live(&lookup);
+        assert!(!out.exists());
+        // Recorded to the whole second: just before the lookup is in doubt.
+        mark_switched(&paths, "default", lookup.at).unwrap();
+        write_live(&lookup);
+        assert!(!out.exists());
+        // A marker that can't be read: in doubt.
+        let marker = paths.profile_state_dir("default").join(SWITCHED_FILE);
+        std::fs::write(&marker, "garbage").unwrap();
+        write_live(&lookup);
+        assert!(!out.exists());
+        // Switched long before it: written.
+        mark_switched(&paths, "default", at("2000-01-01T00:00:00Z")).unwrap();
+        write_live(&lookup);
+        assert_eq!(exported_account().as_deref(), Some("acc-bbbb"));
+
+        // An identity in doubt when the lookup started: nothing.
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(&paths.default_json, r#"{"oauthAccount":{"accountUu"#).unwrap();
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        std::fs::write(&paths.default_json, ACC_B).unwrap();
+        write_live(&lookup);
+        assert!(!out.exists());
+        // The shim passes none: unchanged.
+        write(
+            &paths,
+            &cfg,
+            "default",
+            &record,
+            Source::Statusline,
+            now,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exported_account().as_deref(), Some("acc-bbbb"));
     }
 
     #[test]

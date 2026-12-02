@@ -1203,9 +1203,16 @@ const OWN_UPDATED_AT: &str = "own_updated_at";
 /// them too. Only when they are newer than what is cached there: an older
 /// point is never written over a newer one, nor given a newer time.
 /// Numbers from another machine keep this machine's own time beside them
-/// ([`Usage::own_updated_at`]). `true` when saved; a failed write is
-/// logged.
-pub fn save_point(paths: &Paths, cfg: &crate::config::Config, name: &str, u: &Usage) -> bool {
+/// ([`Usage::own_updated_at`]). The export is written only when `name`'s
+/// account is still the one `lookup` (taken before the numbers were read
+/// or received) recorded. `true` when saved; a failed write is logged.
+pub fn save_point(
+    paths: &Paths,
+    cfg: &crate::config::Config,
+    lookup: &crate::usage_export::Lookup,
+    name: &str,
+    u: &Usage,
+) -> bool {
     let Some(at) = u.updated_at.filter(|_| u.status == Status::Ok) else {
         return false;
     };
@@ -1230,7 +1237,7 @@ pub fn save_point(paths: &Paths, cfg: &crate::config::Config, name: &str, u: &Us
                 "INFO",
                 &format!("usage {name}: newer numbers of its account saved to the cache"),
             );
-            export(paths, cfg, name, &record, export_source(u));
+            export(paths, cfg, lookup, name, &record, export_source(u));
             true
         }
         Err(e) => {
@@ -1246,11 +1253,14 @@ pub fn save_point(paths: &Paths, cfg: &crate::config::Config, name: &str, u: &Us
 /// Save each live result that has usage to the statusline cache
 /// (`~/.mcc/state/<name>/usage.json`), as the record `mcc statusline` writes,
 /// so a later `mcc usage` without `--all` shows it with its age. An
-/// unavailable result leaves that profile's cache as it was. Best effort: a
-/// failed write is logged, never an error.
+/// unavailable result leaves that profile's cache as it was. Its usage
+/// export is written only when the profile's account is still the one
+/// `lookup` (taken before the lookups) recorded. Best effort: a failed
+/// write is logged, never an error.
 pub fn save_to_cache(
     paths: &Paths,
     cfg: &crate::config::Config,
+    lookup: &crate::usage_export::Lookup,
     targets: &[Target],
     all: &[Usage],
 ) {
@@ -1267,6 +1277,7 @@ pub fn save_to_cache(
                     export(
                         paths,
                         cfg,
+                        lookup,
                         &t.name,
                         &record,
                         crate::usage_export::Source::Live,
@@ -1296,16 +1307,20 @@ fn export_source(u: &Usage) -> crate::usage_export::Source {
     }
 }
 
-/// Write `name`'s usage export (#152) from the cache `record` just saved;
-/// a failure is logged, never an error.
+/// Write `name`'s usage export (#152) from the cache `record` just saved,
+/// unless its account changed since `lookup`; a failure is logged, never
+/// an error.
 fn export(
     paths: &Paths,
     cfg: &crate::config::Config,
+    lookup: &crate::usage_export::Lookup,
     name: &str,
     record: &Value,
     source: crate::usage_export::Source,
 ) {
-    if let Err(e) = crate::usage_export::write(paths, cfg, name, record, source, Utc::now()) {
+    let now = Utc::now();
+    if let Err(e) = crate::usage_export::write(paths, cfg, name, record, source, now, Some(lookup))
+    {
         crate::log::write(
             "WARN",
             &format!("usage {name}: usage export not written: {e:#}"),
