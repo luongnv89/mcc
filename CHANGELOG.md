@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- `mcc statusline install --all-profiles` puts the status-line shim in the default profile and in every subscription (OAuth) profile's own `settings.json`, synced or not, so Claude Code keeps each profile's usage cache fresh with no network request. Each file is backed up first, each profile's own `statusLine` is recorded in `~/.mcc/state/<alias>/statusline.json` and still printed by the shim (a profile with none of its own whose settings are synced follows the default's previous one, as after `mcc sync`), and running it again changes nothing. API-key profiles (which `mcc add` already gives the shim in their settings overlay) and profiles whose overlay sets their own `statusLine` are skipped, with a note. `mcc statusline uninstall --all-profiles` restores each previous status line (as plain `uninstall` does). `mcc doctor` (after its report) and `mcc add` now offer this once at a terminal when the shim is missing somewhere, `no` by default; the answer is kept in `[statusline] all_profiles` in `~/.mcc/config.toml` and never asked again. Without a terminal, with `--json` or with `mcc add -y`, nothing is asked and nothing recorded. After a yes, profiles added later get the shim too; `uninstall` records a no. ([#154](https://github.com/luongnv89/mcc/issues/154))
+
 ## [0.14.0] - 2026-12-02
 
 mcc can now sync two profiles with each other: `mcc sync ALIAS --with PEER` copies what changed in one since their last pair sync to the other, both ways, keeps changes made in both as conflicts, and never touches the default or any other profile. `mcc usage` got faster by reading only this machine's accounts unless you pass `--remote`, so anything that reads the `machines` key of `mcc usage --json-v2` (the Herdr plugin, for one) now needs `--remote`. On macOS, the login warning of `mcc usage` and of status lines now follows the Keychain login Claude Code really uses, and a profile whose login failed here keeps saying so even when its row shows another machine's numbers.

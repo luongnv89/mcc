@@ -856,6 +856,12 @@ fn add_profile(paths: &Paths, cfg: &mut Config, env: &EnvInfo, args: &AddArgs) -
     }
 
     summary(paths, cfg, &alias, clone, logged_in);
+    // The profile exists by now: the statusline offer (#154) only warns.
+    if let Err(e) = super::statusline::offer_after_add(paths, cfg, &alias, args.yes) {
+        ui::warn(&format!(
+            "mcc statusline: {e:#} — run `mcc statusline install --all-profiles` to retry"
+        ));
+    }
     Ok(())
 }
 

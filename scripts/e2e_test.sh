@@ -193,6 +193,8 @@ shows "config get returns the value" "Acme" config get profiles.job.label
 ok "config edit (EDITOR=true)" config edit
 ok "statusline install" statusline install
 ok "statusline uninstall" statusline uninstall
+ok "statusline install --all-profiles" statusline install --all-profiles
+ok "statusline uninstall --all-profiles" statusline uninstall --all-profiles
 shows "completions zsh" "#compdef mcc" completions zsh
 ok "completions bash" completions bash
 ok "completions fish" completions fish

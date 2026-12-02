@@ -513,3 +513,268 @@ fn rename_warns_when_the_new_state_dir_exists() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
     assert!(sb.exists(".mcc/state/work/usage.json"));
 }
+
+// ---------------------------------------------------------------------------
+// Every profile (#154)
+// ---------------------------------------------------------------------------
+
+fn uninstall_all(sb: &Sandbox) -> String {
+    let out = sb
+        .mcc()
+        .args(["statusline", "uninstall", "--all-profiles"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    String::from_utf8(out.stderr).unwrap()
+}
+
+/// `--all-profiles` puts the shim in the default and in each subscription
+/// profile's own settings.json (a synced clone and a fresh profile with a
+/// statusLine of its own), backing each up and recording what it replaced;
+/// each profile's status line still prints its own previous output; a
+/// second run changes nothing; a sync afterwards sees no conflict; and
+/// uninstall puts every file back as it was.
+#[test]
+fn all_profiles_installs_chains_and_restores_each_profile() {
+    let sb = sandbox();
+    with_profile(&sb, "lab", "--fresh");
+    let lab = ".mcc/profiles/lab/settings.json";
+    sb.write(
+        lab,
+        r#"{"statusLine":{"type":"command","command":"echo lab-own","padding":2}}"#,
+    );
+    let work = ".mcc/profiles/work/settings.json";
+    let files = [".claude/settings.json", work, lab];
+    let before: Vec<Value> = files.iter().map(|f| settings(&sb, f)).collect();
+
+    let err = install(&sb, &["--all-profiles"]);
+    assert!(err.contains("default profile: set statusLine"), "{err}");
+    assert!(err.contains("profile \"work\": set statusLine"), "{err}");
+    assert!(err.contains("profile \"lab\": set statusLine"), "{err}");
+    assert!(!err.contains("next `mcc sync`"), "{err}");
+    for f in files {
+        let cmd = status_line(&sb, f)["command"].as_str().unwrap().to_string();
+        assert!(cmd.ends_with("mcc statusline"), "{f}: {cmd}");
+    }
+    // The fields beside the command are kept.
+    assert_eq!(status_line(&sb, lab)["padding"], 2);
+    let b = backups(&sb);
+    assert_eq!(b.len(), 3, "{b:?}");
+    for who in ["default", "work", "lab"] {
+        assert!(
+            b.iter()
+                .any(|n| n.starts_with(&format!("settings.json.{who}."))),
+            "{b:?}"
+        );
+        assert!(sb.exists(&format!(".mcc/state/{who}/statusline.json")));
+    }
+    assert_eq!(
+        json(sb.read(".mcc/state/lab/statusline.json").as_bytes())["original"],
+        before[2]["statusLine"]
+    );
+    assert!(
+        sb.read(".mcc/config.toml").contains("all_profiles = true"),
+        "{}",
+        sb.read(".mcc/config.toml")
+    );
+
+    // Each profile still shows its own status line, and caches its usage.
+    assert_eq!(
+        render(&sb, ".claude/settings.json", None, STATUS),
+        "Opus 5 | ctx 12%\n"
+    );
+    assert_eq!(
+        render(&sb, work, Some(".mcc/profiles/work"), STATUS),
+        "Opus 5 | ctx 12%\n"
+    );
+    assert_eq!(
+        sb.read("statusline.env").trim(),
+        sb.path(".mcc/profiles/work").display().to_string()
+    );
+    assert_eq!(
+        render(&sb, lab, Some(".mcc/profiles/lab"), STATUS),
+        "lab-own\n"
+    );
+    for who in ["default", "work", "lab"] {
+        let usage = json(sb.read(&format!(".mcc/state/{who}/usage.json")).as_bytes());
+        assert_eq!(usage["profile"], who);
+    }
+
+    // Again: nothing changes, nothing is backed up.
+    let snapshot: Vec<String> = files.iter().map(|f| sb.read(f)).collect();
+    let err = install(&sb, &["--all-profiles"]);
+    assert_eq!(err.matches("already installed").count(), 3, "{err}");
+    assert_eq!(backups(&sb).len(), 3);
+    let again: Vec<String> = files.iter().map(|f| sb.read(f)).collect();
+    assert_eq!(again, snapshot);
+
+    // The synced profile agrees with the default: sync has nothing to fight.
+    let out = sb
+        .mcc()
+        .args(["sync", "work", "--only", "settings", "--yes"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.to_lowercase().contains("conflict"), "{err}");
+    assert_eq!(
+        status_line(&sb, work),
+        status_line(&sb, ".claude/settings.json")
+    );
+
+    let err = uninstall_all(&sb);
+    assert_eq!(
+        err.matches("restored the previous statusLine").count(),
+        3,
+        "{err}"
+    );
+    for (f, was) in files.iter().zip(&before) {
+        assert_eq!(&settings(&sb, f), was, "{f}");
+    }
+    for who in ["default", "work", "lab"] {
+        assert!(!sb.exists(&format!(".mcc/state/{who}/statusline.json")));
+    }
+    assert!(sb.read(".mcc/config.toml").contains("all_profiles = false"));
+}
+
+/// A profile with no statusLine of its own whose settings are synced gets
+/// the shim from `--all-profiles` (and `mcc add` after a yes) without a
+/// record of its own, so it follows the default's previous statusLine, as a
+/// profile that got the shim through `mcc sync` does: before and after a
+/// sync, and on uninstall.
+#[test]
+fn a_fresh_synced_profile_follows_the_default_status_line() {
+    let sb = sandbox();
+    with_profile(&sb, "lab", "--fresh");
+    let lab = ".mcc/profiles/lab/settings.json";
+    let err = install(&sb, &["--all-profiles"]);
+    assert!(err.contains("profile \"lab\": set statusLine"), "{err}");
+    assert!(!sb.exists(".mcc/state/lab/statusline.json"));
+    assert_eq!(
+        render(&sb, lab, Some(".mcc/profiles/lab"), STATUS),
+        "Opus 5 | ctx 12%\n"
+    );
+
+    sb.mcc()
+        .args(["sync", "lab", "--only", "settings", "--yes"])
+        .assert()
+        .success();
+    assert!(!sb.exists(".mcc/state/lab/statusline.json"));
+    assert_eq!(
+        render(&sb, lab, Some(".mcc/profiles/lab"), STATUS),
+        "Opus 5 | ctx 12%\n"
+    );
+
+    // `mcc add` after the yes: the same for a new fresh profile.
+    sb.mcc()
+        .args(["add", "lab2", "--fresh", "-y"])
+        .assert()
+        .success();
+    let lab2 = ".mcc/profiles/lab2/settings.json";
+    assert!(!sb.exists(".mcc/state/lab2/statusline.json"));
+    assert_eq!(
+        render(&sb, lab2, Some(".mcc/profiles/lab2"), STATUS),
+        "Opus 5 | ctx 12%\n"
+    );
+
+    uninstall_all(&sb);
+    for f in [lab, lab2, ".claude/settings.json"] {
+        assert_eq!(
+            status_line(&sb, f),
+            json!({"command": "~/.claude/statusline.sh"}),
+            "{f}"
+        );
+    }
+}
+
+/// With `[sync] exclude = ["settings"]`, `--all-profiles` needs no `--yes`
+/// and no terminal: asking for every profile is the consent. The profile's
+/// own statusLine is chained (here behind `--prefix`). An API-key profile
+/// is left to its settings overlay.
+#[test]
+fn all_profiles_covers_profiles_that_do_not_sync_settings() {
+    let sb = sandbox();
+    let cfg = sb
+        .read(".mcc/config.toml")
+        .replace("exclude = []", "exclude = [\"settings\"]");
+    sb.write(".mcc/config.toml", &cfg);
+    let work = ".mcc/profiles/work/settings.json";
+    sb.write(work, r#"{"statusLine":{"command":"echo work-own"}}"#);
+    sb.mcc()
+        .args(["add", "api", "--fresh", "--api-key-helper", "echo x", "-y"])
+        .assert()
+        .success();
+    let api = sb.read(".mcc/profiles/api/settings.json");
+
+    let err = install(&sb, &["--all-profiles", "--prefix"]);
+    assert!(err.contains("profile \"work\": set statusLine"), "{err}");
+    assert!(!err.contains("not added to"), "{err}");
+    assert!(
+        err.contains("profile \"api\": skipped, an API-key profile"),
+        "{err}"
+    );
+    assert_eq!(sb.read(".mcc/profiles/api/settings.json"), api);
+    assert_eq!(
+        render(&sb, work, Some(".mcc/profiles/work"), STATUS),
+        "[work] work-own\n"
+    );
+
+    uninstall_all(&sb);
+    assert_eq!(status_line(&sb, work), json!({"command": "echo work-own"}));
+}
+
+/// Without a terminal, `mcc doctor` and `mcc add` never offer the shim and
+/// record nothing: a question nobody saw is not a no.
+#[test]
+fn no_offer_without_a_terminal() {
+    let sb = sandbox();
+    let config = sb.read(".mcc/config.toml");
+    let default = sb.read(".claude/settings.json");
+    let out = sb.mcc().args(["doctor"]).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("Install the mcc statusline in"), "{err}");
+    assert_eq!(sb.read(".mcc/config.toml"), config);
+    assert_eq!(sb.read(".claude/settings.json"), default);
+
+    with_profile(&sb, "lab", "--fresh");
+    assert!(!sb.read(".mcc/config.toml").contains("[statusline]"));
+    assert!(!sb.exists(".mcc/profiles/lab/settings.json"));
+    assert!(!sb.exists(".mcc/state/lab/statusline.json"));
+}
+
+/// After a yes (`install --all-profiles`), `mcc add` gives the new profile
+/// the shim too, and says so; after a no (`uninstall`), it doesn't.
+#[test]
+fn add_follows_the_recorded_answer() {
+    let sb = sandbox();
+    install(&sb, &["--all-profiles"]);
+    let out = sb
+        .mcc()
+        .args(["add", "lab", "--fresh", "-y"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("profile \"lab\": set statusLine"), "{err}");
+    assert!(err.contains("[statusline] all_profiles"), "{err}");
+    let lab = ".mcc/profiles/lab/settings.json";
+    assert_eq!(
+        status_line(&sb, lab)["command"],
+        status_line(&sb, ".claude/settings.json")["command"]
+    );
+
+    uninstall_all(&sb);
+    let out = sb
+        .mcc()
+        .args(["add", "lab2", "--fresh", "-y"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("set statusLine"), "{err}");
+    assert!(!sb.exists(".mcc/state/lab2/statusline.json"));
+}
