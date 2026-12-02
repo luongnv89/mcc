@@ -1,0 +1,1400 @@
+//! The usage export (#152): `~/.mcc/share/usage/<alias>.json`, schema
+//! `mcc-usage/1`, a public contract for other local apps (first: CUStats
+//! for Mac, a sandboxed app that reads files only and never runs mcc).
+//!
+//! Every write of a profile's statusline cache (`state/<alias>/usage.json`)
+//! also writes its export: the `mcc statusline` shim (`statusline`), `mcc
+//! usage --all` (`live`) and the `--remote` merge (`remote`). The export
+//! adds what the cache lacks: a schema, the account's identity (account
+//! and organization UUIDs and the organization type, never the email) and
+//! ISO-8601 UTC times. A window that has reset by the time it is written is
+//! `null`, as `mcc usage` drops it. API-key profiles (no rate limits) and
+//! Devin get none.
+//!
+//! The shim runs many times a minute ([`session_identity`],
+//! [`write_for_session`]), so it is bounded and
+//! lock-free: the config is the one the caller already loaded; the
+//! profile's state file is parsed (for its identifiers only, the rest
+//! skipped) only when its fingerprint (inode, size, mtime, ctime, taken
+//! from the very file read, once it has been still for 2 seconds) differs
+//! from the one remembered in `state/<alias>/export-identity.json`, and
+//! read once for both its cache record and its export; then one atomic
+//! write. After `mcc default` changed a profile's account, the shim
+//! also checks when the session started ([`predates_switch`]). It never
+//! logs, and the callers ignore its errors. Whenever the identity is in
+//! doubt, no export is written: the one there stays. So a session whose
+//! `CLAUDE_CONFIG_DIR` is set to the default dir gets none (its cache
+//! still): Claude Code keeps that login apart from `~/.claude.json`'s.
+//!
+//! `mcc usage --all` and the `--remote` merge get their numbers seconds or
+//! minutes before they write them (a token refresh, an SSH fan-out). So
+//! they take a [`Lookup`] first, recording each profile's account, and
+//! write an export only for a profile whose account is still that one and
+//! wasn't switched since: a `mcc default`, `mcc login` or in-session
+//! `/login` meanwhile would otherwise pair one account's numbers with
+//! another's identity.
+//!
+//! A cache record names the account that measured it ([`MeasuredBy`]).
+//! The `--remote` merge exports another point (another machine's, or
+//! another profile's of the same account) only when that point records the
+//! same account (`account_uuid`, `org_uuid`) as the profile: its rows match
+//! accounts by what their state files say now, which an account change
+//! that left the cache in place would get wrong. A cache written by an
+//! older mcc carries no account, so it is never exported.
+//!
+//! The contract (README, `docs/mcc-usage-1.schema.json`): fields are only
+//! ever added; a change that breaks readers bumps the `schema` major.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::commands::statusline::DEFAULT_PROFILE;
+use crate::config::{Account, Config};
+use crate::paths::Paths;
+
+/// The export's `schema` value. Its major changes only on a breaking change.
+pub const SCHEMA: &str = "mcc-usage/1";
+
+/// Which writer produced the numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// Claude Code's status line, through the `mcc statusline` shim.
+    Statusline,
+    /// A live lookup (`mcc usage --all`).
+    Live,
+    /// The `mcc usage --remote` merge: newer numbers of the same account.
+    Remote,
+}
+
+/// The account a profile is signed in to, as the export names it. No email
+/// and no organization name: only opaque identifiers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub account_uuid: Option<String>,
+    pub org_uuid: Option<String>,
+    pub org_type: Option<String>,
+}
+
+impl Identity {
+    fn of(a: &Account) -> Self {
+        Self {
+            account_uuid: a.uuid.clone(),
+            org_uuid: a.organization_uuid.clone(),
+            org_type: a.organization_type.clone(),
+        }
+    }
+}
+
+/// One window of the export.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExportWindow {
+    pub used_percentage: f64,
+    /// ISO-8601 UTC; `null` when Claude Code gave no reset time.
+    pub resets_at: Option<String>,
+}
+
+/// The export file, field for field (and in this order).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Export {
+    pub schema: String,
+    pub alias: String,
+    pub account_uuid: Option<String>,
+    pub org_uuid: Option<String>,
+    pub org_type: Option<String>,
+    pub measured_at: String,
+    pub written_at: String,
+    pub source: Source,
+    pub five_hour: Option<ExportWindow>,
+    pub seven_day: Option<ExportWindow>,
+}
+
+/// `~/.mcc/share/usage/<alias>.json`.
+pub fn path(paths: &Paths, alias: &str) -> PathBuf {
+    paths.share_usage_dir.join(format!("{alias}.json"))
+}
+
+fn iso(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The export for `alias` from `record`, a statusline cache record
+/// (`usage.json`: `updated_at`, and `five_hour` / `seven_day` with
+/// `used_percentage` and `resets_at`, epoch seconds or RFC 3339). Its
+/// `updated_at` is when the numbers were measured. A window that has reset
+/// by `now` (or, without a reset time, is a whole window old) is `None`,
+/// as [`crate::usage`] drops it when reading the cache. `None` when the
+/// record has no `updated_at`.
+pub fn build(
+    alias: &str,
+    identity: &Identity,
+    record: &Value,
+    source: Source,
+    now: DateTime<Utc>,
+) -> Option<Export> {
+    let measured = record.get("updated_at").and_then(crate::usage::timestamp)?;
+    let window = |key: &str, length: chrono::Duration| {
+        let w = record.get(key)?;
+        let used_percentage = w.get("used_percentage")?.as_f64()?;
+        let resets_at = w.get("resets_at").and_then(crate::usage::timestamp);
+        let ends = resets_at.unwrap_or(measured + length);
+        (ends > now).then(|| ExportWindow {
+            used_percentage,
+            resets_at: resets_at.map(iso),
+        })
+    };
+    Some(Export {
+        schema: SCHEMA.into(),
+        alias: alias.into(),
+        account_uuid: identity.account_uuid.clone(),
+        org_uuid: identity.org_uuid.clone(),
+        org_type: identity.org_type.clone(),
+        measured_at: iso(measured),
+        written_at: iso(now),
+        source,
+        five_hour: window("five_hour", chrono::Duration::hours(5)),
+        seven_day: window("seven_day", chrono::Duration::days(7)),
+    })
+}
+
+/// In a profile's state dir (private): the account its state file named
+/// when the shim last read it, with that file's [`Fingerprint`], so an
+/// unchanged state file isn't parsed again on every refresh.
+pub const IDENTITY_FILE: &str = "export-identity.json";
+
+/// A file changed this recently (or later) is never taken as unchanged by
+/// its [`Fingerprint`]: a second change within the same clock tick of a
+/// coarse file system could leave its times and size as they were.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// What tells a state file's versions apart, captured from the open file
+/// that is read: any rewrite (in place, or a new file renamed over it)
+/// changes its inode, size, mtime or ctime (which nothing can set back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Fingerprint {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_ns: i64,
+}
+
+impl Fingerprint {
+    fn of(m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.size(),
+            mtime: m.mtime(),
+            mtime_ns: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_ns: m.ctime_nsec(),
+        }
+    }
+
+    /// Whether the file had been left alone for [`SETTLE`] at `at`.
+    fn settled(&self, at: SystemTime) -> bool {
+        let ns = |s: i64, n: i64| i128::from(s) * 1_000_000_000 + i128::from(n);
+        let Ok(at) = at.duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        let last = ns(self.mtime, self.mtime_ns).max(ns(self.ctime, self.ctime_ns));
+        i128::try_from(at.as_nanos()).unwrap_or(i128::MAX) - last
+            >= i128::try_from(SETTLE.as_nanos()).unwrap_or(i128::MAX)
+    }
+}
+
+/// [`IDENTITY_FILE`]: what the state file `state_json` named, when its
+/// fingerprint was `fingerprint`. `account` is `None` for no account (the
+/// identity is then the record's, taken from the config each time), else
+/// one whose three identifiers are all known, which no record can change.
+#[derive(Debug, Serialize, Deserialize)]
+struct Remembered {
+    state_json: PathBuf,
+    fingerprint: Fingerprint,
+    account: Option<Identity>,
+}
+
+/// The identity of profile `alias`: the account its state file's
+/// `oauthAccount` names (what Claude Code is signed in to, so whose numbers
+/// these are), completed from its `[profiles.<alias>.account]` record when
+/// that is the same login (never mixing two organizations' fields, as
+/// [`crate::metrics::profile_account`] does); the record alone when the
+/// state file names no account. The default profile's state file is
+/// `~/.claude.json`, and it has no record. Unknown fields are `None`.
+///
+/// `None` when in doubt: the state file can't be read or parsed right now,
+/// or kept changing while it was read (Claude Code rewriting it, as after
+/// an in-session `/login`). Then no export is written: the one already
+/// there stays, and the next refresh reads the file again.
+///
+/// With `remember` (the shim), a state file whose fingerprint is the one
+/// [`IDENTITY_FILE`] recorded is not parsed again.
+fn identity(paths: &Paths, cfg: &Config, alias: &str, remember: bool) -> Option<Identity> {
+    identity_with(paths, cfg, alias, remember, &SystemTime::now, &mut || {})
+}
+
+/// [`identity`], with the clock and a hook run between reading the state
+/// file and remembering it, for the tests.
+fn identity_with(
+    paths: &Paths,
+    cfg: &Config,
+    alias: &str,
+    remember: bool,
+    now: &dyn Fn() -> SystemTime,
+    after_read: &mut dyn FnMut(),
+) -> Option<Identity> {
+    let (recorded, state_json) = if alias == DEFAULT_PROFILE {
+        (None, paths.default_json.clone())
+    } else {
+        match cfg.profiles.get(alias) {
+            Some(p) => (p.account.clone(), p.dir.join(".claude.json")),
+            None => (None, paths.profile_dir(alias).join(".claude.json")),
+        }
+    };
+    let of_record = || recorded.as_ref().map(Identity::of).unwrap_or_default();
+    let memo = paths.profile_state_dir(alias).join(IDENTITY_FILE);
+    if remember && let Some(r) = remembered(&memo, &state_json, now()) {
+        return Some(r.account.unwrap_or_else(of_record));
+    }
+    let (read, fingerprint) = read_state(&state_json)?;
+    after_read();
+    let (identity, keep) = match read {
+        StateRead::Account(a) => {
+            let complete =
+                a.uuid.is_some() && a.organization_uuid.is_some() && a.organization_type.is_some();
+            let id = Identity::of(&a.or_recorded(recorded.clone()));
+            let keep = complete.then(|| Some(id.clone()));
+            (id, keep)
+        }
+        StateRead::NoAccount => (of_record(), Some(None)),
+        StateRead::Unreadable => {
+            let _ = std::fs::remove_file(&memo);
+            return None;
+        }
+    };
+    if remember {
+        // Only a fingerprint taken from the file that was read, and only
+        // once that file had settled: else read it again next time.
+        match (fingerprint.filter(|f| f.settled(now())), keep) {
+            (Some(fingerprint), Some(account)) => {
+                let r = Remembered {
+                    state_json,
+                    fingerprint,
+                    account,
+                };
+                if let Ok(bytes) = serde_json::to_vec(&r) {
+                    let _ = crate::fsutil::write_atomic(&memo, &bytes);
+                }
+            }
+            _ => {
+                let _ = std::fs::remove_file(&memo);
+            }
+        }
+    }
+    Some(identity)
+}
+
+/// What [`IDENTITY_FILE`] remembers of `state_json`, when that file's
+/// fingerprint is still the one it was read with, and had settled.
+fn remembered(memo: &Path, state_json: &Path, now: SystemTime) -> Option<Remembered> {
+    let r: Remembered = serde_json::from_slice(&std::fs::read(memo).ok()?).ok()?;
+    let current = Fingerprint::of(&std::fs::metadata(state_json).ok()?);
+    (r.state_json == state_json && r.fingerprint == current && current.settled(now)).then_some(r)
+}
+/// What a state file says about its account.
+#[derive(Debug, PartialEq)]
+enum StateRead {
+    Account(Account),
+    /// No file, or no account in it (signed out).
+    NoAccount,
+    /// The file is there but can't be read or parsed.
+    Unreadable,
+}
+
+/// The state file `state_json` and the [`Fingerprint`] of the very file
+/// read (`None` when there is none). The path is checked again after the
+/// read: a file rewritten meanwhile is read again, at most three times, then
+/// `None` (still changing: in doubt).
+fn read_state(state_json: &Path) -> Option<(StateRead, Option<Fingerprint>)> {
+    use std::io::Read;
+    for _ in 0..3 {
+        let mut file = match std::fs::File::open(state_json) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Some((StateRead::NoAccount, None));
+            }
+            Err(_) => return Some((StateRead::Unreadable, None)),
+        };
+        let Ok(before) = file.metadata().map(|m| Fingerprint::of(&m)) else {
+            return Some((StateRead::Unreadable, None));
+        };
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            return Some((StateRead::Unreadable, None));
+        }
+        let after = std::fs::metadata(state_json).map(|m| Fingerprint::of(&m));
+        if after.is_ok_and(|a| a == before) {
+            return Some((parse_state(&bytes), Some(before)));
+        }
+    }
+    None
+}
+
+/// The account in a Claude Code state file, parsed for its identifiers
+/// alone: the rest of the file (often megabytes of project history) is
+/// skipped without being kept. The email is read only to tell whether it
+/// is the recorded login ([`Account::or_recorded`]); it is never written.
+fn parse_state(bytes: &[u8]) -> StateRead {
+    #[derive(Deserialize)]
+    struct State {
+        #[serde(rename = "oauthAccount", default)]
+        oauth: Option<OAuth>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OAuth {
+        #[serde(default, deserialize_with = "lenient")]
+        email_address: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        account_uuid: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        organization_uuid: Option<String>,
+        #[serde(default, deserialize_with = "lenient")]
+        organization_type: Option<String>,
+    }
+    /// A string, or `None` for anything else, so one odd field doesn't
+    /// lose the others.
+    fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        Ok(match Value::deserialize(d)? {
+            Value::String(s) if !s.is_empty() => Some(s),
+            _ => None,
+        })
+    }
+    let Ok(state) = serde_json::from_slice::<State>(bytes) else {
+        return StateRead::Unreadable;
+    };
+    let Some(o) = state.oauth else {
+        return StateRead::NoAccount;
+    };
+    let a = Account {
+        email: o.email_address,
+        uuid: o.account_uuid,
+        organization: None,
+        organization_uuid: o.organization_uuid,
+        organization_type: o.organization_type,
+        recorded_at: None,
+    };
+    if a == Account::default() {
+        StateRead::NoAccount
+    } else {
+        StateRead::Account(a)
+    }
+}
+
+/// Whether `alias` has an export: the default profile and registered
+/// profiles, unless Claude Code uses an API key there (no rate limits).
+fn exported(paths: &Paths, cfg: &Config, alias: &str) -> bool {
+    match cfg.profiles.get(alias) {
+        Some(p) => !p.is_api_key(),
+        None => {
+            alias == DEFAULT_PROFILE && !crate::config::settings_use_api_key(&paths.default_dir)
+        }
+    }
+}
+
+/// Write `alias`'s export from the cache `record` just written for it, by
+/// a writer other than the shim ([`write_for_session`]). Only for the
+/// profiles [`exported`] accepts: nothing for a directory mcc no longer
+/// manages (a deleted profile's session still running) nor for an API-key
+/// profile (the default one included). Nothing either when its identity is
+/// in doubt ([`identity`], read from the state file each time): a wrong
+/// identity is worse than an old file. Nor when the account is no longer
+/// the one the [`Lookup`] (taken before the numbers were got) recorded
+/// ([`Lookup::vouches_for`]); and for numbers measured elsewhere
+/// ([`Guard::Borrowed`]), unless the record names the very account
+/// ([`MeasuredBy`]). The folders are made 0755 and the file 0644, written
+/// atomically (a temp file, `.<alias>.json.mcc-tmp-<pid>`, renamed over
+/// it). Never logs.
+pub fn write(
+    paths: &Paths,
+    cfg: &Config,
+    alias: &str,
+    record: &Value,
+    source: Source,
+    now: DateTime<Utc>,
+    guard: Guard<'_>,
+) -> Result<()> {
+    if !exported(paths, cfg, alias) {
+        return Ok(());
+    }
+    let Some(identity) = identity(paths, cfg, alias, false) else {
+        return Ok(());
+    };
+    let (lookup, borrowed) = match guard {
+        Guard::Own(l) => (l, false),
+        Guard::Borrowed(l) => (l, true),
+    };
+    if !lookup.vouches_for(paths, alias, &identity) {
+        return Ok(());
+    }
+    if borrowed && !MeasuredBy::of_record(record).is_some_and(|m| m.is_exactly(&identity)) {
+        return Ok(());
+    }
+    write_as(paths, alias, &identity, record, source, now)
+}
+
+/// What [`write`] checks before it writes.
+#[derive(Debug, Clone, Copy)]
+pub enum Guard<'a> {
+    /// The profile's own numbers, got since the lookup started (`mcc
+    /// usage --all`): its account must be unchanged since.
+    Own(&'a Lookup),
+    /// Numbers measured elsewhere, another machine's or another profile's
+    /// of the same account (the `--remote` merge): also, the record must
+    /// name the profile's account and organization ([`MeasuredBy`]), both
+    /// known. A record that names none (an older mcc's, or a session whose
+    /// login is its own) is in doubt.
+    Borrowed(&'a Lookup),
+}
+
+/// The status-line shim's identity for `alias`, read once a refresh for
+/// both its cache record ([`MeasuredBy`]) and its export
+/// ([`write_for_session`]): `None` when `alias` has no export
+/// ([`exported`]) or its identity is in doubt. The identity
+/// [`IDENTITY_FILE`] remembers is reused.
+pub fn session_identity(paths: &Paths, cfg: &Config, alias: &str) -> Option<Identity> {
+    exported(paths, cfg, alias)
+        .then(|| identity(paths, cfg, alias, true))
+        .flatten()
+}
+
+/// The shim's export of `alias`, from the cache `record` it just wrote,
+/// under the identity [`session_identity`] gave. Never logs.
+pub fn write_for_session(
+    paths: &Paths,
+    alias: &str,
+    identity: &Identity,
+    record: &Value,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    write_as(paths, alias, identity, record, Source::Statusline, now)
+}
+
+fn write_as(
+    paths: &Paths,
+    alias: &str,
+    identity: &Identity,
+    record: &Value,
+    source: Source,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let Some(export) = build(alias, identity, record, source, now) else {
+        return Ok(());
+    };
+    save(paths, &export)
+}
+
+/// The account that measured a cache record's numbers, as the record
+/// names it (its `account_uuid` and `org_uuid` keys; never an email). The
+/// shim and `mcc usage --all` write it when they know it; it goes with
+/// the numbers wherever they are saved again (the `--remote` merge, to
+/// another profile or machine), so they are exported only under that
+/// account ([`Guard::Borrowed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredBy {
+    pub account_uuid: String,
+    pub org_uuid: Option<String>,
+}
+
+impl MeasuredBy {
+    /// `identity`'s account, when its UUID is known.
+    pub fn of(identity: &Identity) -> Option<Self> {
+        Some(Self {
+            account_uuid: identity.account_uuid.clone()?,
+            org_uuid: identity.org_uuid.clone(),
+        })
+    }
+
+    /// What a cache record names, if anything.
+    pub fn of_record(record: &Value) -> Option<Self> {
+        let text = |key: &str| {
+            record
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Some(Self {
+            account_uuid: text("account_uuid")?,
+            org_uuid: text("org_uuid"),
+        })
+    }
+
+    /// Put it in the cache `record`.
+    pub fn stamp(&self, record: &mut Value) {
+        if let Some(map) = record.as_object_mut() {
+            map.insert(
+                "account_uuid".into(),
+                Value::from(self.account_uuid.clone()),
+            );
+            map.insert("org_uuid".into(), Value::from(self.org_uuid.clone()));
+        }
+    }
+
+    /// Whether it is `identity`'s account in `identity`'s organization,
+    /// both known on both sides.
+    fn is_exactly(&self, identity: &Identity) -> bool {
+        identity.account_uuid.as_deref() == Some(self.account_uuid.as_str())
+            && self.org_uuid.is_some()
+            && identity.org_uuid == self.org_uuid
+    }
+}
+
+/// What a writer other than the shim knew of each profile's account before
+/// it got that profile's numbers: `mcc usage --all` and the `--remote`
+/// merge take one first, and [`write`] checks it again when it writes,
+/// which may be minutes later (a token refresh, an SSH fan-out).
+#[derive(Debug)]
+pub struct Lookup {
+    /// When it was taken: before any identity was read.
+    at: DateTime<Utc>,
+    /// Each profile's identity then; `None` when it was in doubt.
+    identities: HashMap<String, Option<Identity>>,
+}
+
+impl Lookup {
+    /// Record now, then the identity of each of `aliases` that has an
+    /// export ([`exported`]), read from its state file. Taken before any
+    /// of their numbers are looked up, read or received.
+    pub fn start<'a>(
+        paths: &Paths,
+        cfg: &Config,
+        aliases: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let at = Utc::now();
+        let identities = aliases
+            .into_iter()
+            .filter(|a| exported(paths, cfg, a))
+            .map(|a| (a.to_string(), identity(paths, cfg, a, false)))
+            .collect();
+        Self { at, identities }
+    }
+
+    /// The account that measured `alias`'s numbers got since this lookup
+    /// started, for its cache record: its identity read now, when the
+    /// lookup vouches for it and its UUID is known.
+    pub fn measured_by(&self, paths: &Paths, cfg: &Config, alias: &str) -> Option<MeasuredBy> {
+        if !exported(paths, cfg, alias) {
+            return None;
+        }
+        let now = identity(paths, cfg, alias, false)?;
+        self.vouches_for(paths, alias, &now)
+            .then(|| MeasuredBy::of(&now))
+            .flatten()
+    }
+
+    /// Whether numbers got since this lookup started are `alias`'s account
+    /// `now` (its identity read just now): the lookup knew `alias`, its
+    /// identity was certain then and is the same now, and the account was
+    /// not switched since ([`SWITCHED_FILE`], whose whole seconds are given
+    /// [`SWITCH_MARGIN`]). An account that changed and changed back is the
+    /// same account. `false` whenever it can't tell.
+    fn vouches_for(&self, paths: &Paths, alias: &str, now: &Identity) -> bool {
+        let same = self
+            .identities
+            .get(alias)
+            .and_then(Option::as_ref)
+            .is_some_and(|then| then == now);
+        same && match switched_at(paths, alias) {
+            Switch::Never => true,
+            Switch::At(t) => t + SWITCH_MARGIN <= self.at,
+            Switch::Unknown => false,
+        }
+    }
+}
+
+/// Remove the exports no profile should have: a profile deleted while one
+/// of its sessions was still writing (or whose `mcc delete` stopped early),
+/// or one that uses an API key now. Temp files (`.`-names) are left to
+/// their writers. Every command but the shim calls it, with a config that
+/// loaded; a failure is logged.
+pub fn prune(paths: &Paths, cfg: &Config) {
+    let Ok(entries) = std::fs::read_dir(&paths.share_usage_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(alias) = name
+            .to_str()
+            .filter(|n| !n.starts_with('.'))
+            .and_then(|n| n.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if exported(paths, cfg, alias) {
+            continue;
+        }
+        match crate::fsutil::remove_any(&entry.path()) {
+            Ok(()) => crate::log::write(
+                "INFO",
+                &format!("usage export of {alias} removed: no Claude login profile has it"),
+            ),
+            Err(e) => crate::log::write(
+                "WARN",
+                &format!("could not remove the usage export of {alias}: {e:#}"),
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions started before `mcc default` changed a profile's account
+// ---------------------------------------------------------------------------
+
+/// In a profile's state dir: when `mcc default` last changed its account
+/// (RFC 3339), written by [`mark_switched`].
+pub const SWITCHED_FILE: &str = "account-switched-at";
+
+/// A session (or a [`Lookup`]) must have started this long after the
+/// switch to count as after it: process start times are only as exact as
+/// the clock, and the switch is recorded to the whole second, so up to a
+/// second early.
+const SWITCH_MARGIN: chrono::Duration = chrono::Duration::seconds(5);
+
+/// A process this young is the per-refresh one between Claude Code and
+/// the shim (or Claude Code just started, whose parent is older still).
+const RECENT: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Record that `alias`'s account changed at `now` (`mcc default`). A
+/// Claude Code session started before then keeps the old account's login,
+/// so the shim writes nothing for it after this ([`predates_switch`]); nor
+/// does a [`Lookup`] started before then.
+pub fn mark_switched(paths: &Paths, alias: &str, now: DateTime<Utc>) -> Result<()> {
+    let path = paths.profile_state_dir(alias).join(SWITCHED_FILE);
+    crate::fsutil::write_atomic(&path, format!("{}\n", iso(now)).as_bytes())
+}
+
+/// What [`SWITCHED_FILE`] says of `alias`'s last account switch.
+enum Switch {
+    /// No marker: the account never switched (one failed `open`).
+    Never,
+    /// At this time, to the whole second.
+    At(DateTime<Utc>),
+    /// A marker that can't be read or parsed: in doubt.
+    Unknown,
+}
+
+/// `alias`'s [`SWITCHED_FILE`], read for [`predates_switch`] (the shim) and
+/// [`Lookup::vouches_for`] (the other writers).
+fn switched_at(paths: &Paths, alias: &str) -> Switch {
+    match std::fs::read_to_string(paths.profile_state_dir(alias).join(SWITCHED_FILE)) {
+        Ok(s) => match DateTime::parse_from_rfc3339(s.trim()) {
+            Ok(t) => Switch::At(t.with_timezone(&Utc)),
+            Err(_) => Switch::Unknown,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Switch::Never,
+        Err(_) => Switch::Unknown,
+    }
+}
+
+/// Whether the session that sent `status` may have started before
+/// `alias`'s last account switch, so that its numbers may be the old
+/// account's: then the shim writes neither the export nor the cache, which
+/// the `--remote` merge would export again. `false` when the account never
+/// switched (one failed `open`); `true` whenever it can't tell.
+///
+/// The session started at the earlier of its Claude Code process's start
+/// ([`session_process_start`]) and `now - cost.total_duration_ms` when the
+/// status gives it. Each can only err towards an earlier start, so towards
+/// skipping.
+pub fn predates_switch(paths: &Paths, alias: &str, status: &Value, now: DateTime<Utc>) -> bool {
+    let switched = match switched_at(paths, alias) {
+        Switch::Never => return false,
+        Switch::At(t) => t,
+        Switch::Unknown => return true,
+    };
+    let Some(process) = session_process_start(now) else {
+        return true;
+    };
+    let by_status = status
+        .pointer("/cost/total_duration_ms")
+        .and_then(Value::as_f64)
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)
+        .and_then(|ms| chrono::Duration::try_milliseconds(ms as i64))
+        .map(|d| now - d);
+    let started = by_status.map_or(process, |s| s.min(process));
+    started <= switched + SWITCH_MARGIN
+}
+
+/// When the Claude Code process the shim runs under started: the nearest
+/// ancestor that is neither a shell nor younger than [`RECENT`] (the
+/// `sh -c` Claude Code runs the status line through, a wrapper started for
+/// this refresh). Each one skipped is younger than its parent, so a wrong
+/// pick is always an older process. `None` when it can't tell (an
+/// unsupported system, an orphan).
+fn session_process_start(now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    const SHELLS: [&str; 9] = [
+        "sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "tcsh", "csh",
+    ];
+    let mut pid = i32::try_from(std::os::unix::process::parent_id()).ok()?;
+    for _ in 0..32 {
+        if pid <= 1 {
+            return None;
+        }
+        let p = process(pid)?;
+        let shell = SHELLS.contains(&p.name.trim_start_matches('-'));
+        if !shell && now - p.start > RECENT {
+            return Some(p.start);
+        }
+        pid = p.parent;
+    }
+    None
+}
+
+/// What [`session_process_start`] needs of a process.
+struct Process {
+    parent: i32,
+    name: String,
+    start: DateTime<Utc>,
+}
+
+#[cfg(target_os = "macos")]
+fn process(pid: i32) -> Option<Process> {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    // SAFETY: proc_bsdinfo is plain data; proc_pidinfo writes at most
+    // `size` bytes into it and returns how many it wrote.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            i32::try_from(size).ok()?,
+        )
+    };
+    if usize::try_from(n).ok()? != size {
+        return None;
+    }
+    let name: Vec<u8> = info
+        .pbi_comm
+        .iter()
+        .take_while(|c| **c != 0)
+        .map(|c| *c as u8)
+        .collect();
+    let micros = u32::try_from(info.pbi_start_tvusec).ok()?;
+    Some(Process {
+        parent: i32::try_from(info.pbi_ppid).ok()?,
+        name: String::from_utf8_lossy(&name).into_owned(),
+        start: DateTime::from_timestamp(i64::try_from(info.pbi_start_tvsec).ok()?, micros * 1000)?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn process(pid: i32) -> Option<Process> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    // SAFETY: sysconf reads a constant.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    (hz > 0).then_some(())?;
+    linux_process(&stat, &uptime, hz as f64, Utc::now())
+}
+
+/// A process from its `/proc/<pid>/stat` line, as of `now`: its start, in
+/// clock ticks (`hz` a second) since boot, made an age with `/proc/uptime`
+/// (the same clock), so the wall clock's adjustments since boot don't
+/// matter. Plain parsing, so it is tested everywhere.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_process(stat: &str, uptime: &str, hz: f64, now: DateTime<Utc>) -> Option<Process> {
+    // The name is between the first `(` and the last `)`: it may hold both.
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    let name = stat.get(open + 1..close)?.to_string();
+    let fields: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
+    // Fields 3 (state) onwards: 4 is the parent, 22 the start time.
+    let parent = fields.get(1)?.parse().ok()?;
+    let ticks: f64 = fields.get(19)?.parse().ok()?;
+    let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    let age = chrono::Duration::try_milliseconds(((uptime - ticks / hz) * 1000.0) as i64)?;
+    Some(Process {
+        parent,
+        name,
+        start: now - age,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process(_pid: i32) -> Option<Process> {
+    None
+}
+
+fn save(paths: &Paths, export: &Export) -> Result<()> {
+    ensure_dirs(paths)?;
+    let mut text = serde_json::to_string_pretty(export).context("serializing the usage export")?;
+    text.push('\n');
+    write_public(&path(paths, &export.alias), text.as_bytes())
+}
+
+/// `~/.mcc/share` and `~/.mcc/share/usage`, readable by other apps (0755).
+fn ensure_dirs(paths: &Paths) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let share = paths
+        .share_usage_dir
+        .parent()
+        .unwrap_or(&paths.share_usage_dir);
+    for dir in [share, paths.share_usage_dir.as_path()] {
+        if !dir.is_dir() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("chmod 755 {}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// [`crate::fsutil::write_atomic`], with the file 0644 whatever the umask
+/// or the mode of the file it replaces.
+fn write_public(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.mcc-tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    let done = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("chmod 644 {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
+/// Remove `alias`'s export (a deleted profile, or one whose account
+/// changed: `mcc default`). Missing is fine.
+pub fn remove(paths: &Paths, alias: &str) -> Result<()> {
+    crate::fsutil::remove_any(&path(paths, alias))
+}
+
+/// `mcc rename`: the export follows the profile's new name. The old file
+/// goes; the new one is built again from it ([`build`], as of `now`), with
+/// `alias` changed and its identity, `measured_at` and `source` as they
+/// were: so a window that has reset since is `null`, as in any export,
+/// and `written_at` is `now`. Nothing when there was none.
+pub fn rename(paths: &Paths, old: &str, new: &str, now: DateTime<Utc>) -> Result<()> {
+    let from = path(paths, old);
+    let Ok(bytes) = std::fs::read(&from) else {
+        return Ok(());
+    };
+    if let Ok(e) = serde_json::from_slice::<Export>(&bytes) {
+        let window = |w: &Option<ExportWindow>| {
+            w.as_ref().map(|w| {
+                serde_json::json!({"used_percentage": w.used_percentage, "resets_at": w.resets_at})
+            })
+        };
+        let record = serde_json::json!({
+            "updated_at": e.measured_at,
+            "five_hour": window(&e.five_hour),
+            "seven_day": window(&e.seven_day),
+        });
+        let identity = Identity {
+            account_uuid: e.account_uuid,
+            org_uuid: e.org_uuid,
+            org_type: e.org_type,
+        };
+        if let Some(moved) = build(new, &identity, &record, e.source, now) {
+            save(paths, &moved)?;
+        }
+    }
+    remove(paths, old)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn build_converts_times_and_drops_reset_windows() {
+        let now = at("2026-12-02T20:10:29Z");
+        let ident = Identity {
+            account_uuid: Some("acc".into()),
+            org_uuid: Some("org".into()),
+            org_type: Some("claude_max".into()),
+        };
+        // Epoch seconds from Claude Code; one window already reset.
+        let record = json!({
+            "profile": "work",
+            "updated_at": "2026-12-02T20:00:00Z",
+            "five_hour": {"used_percentage": 2, "resets_at": at("2026-12-02T20:00:00Z").timestamp()},
+            "seven_day": {"used_percentage": 33.5, "resets_at": at("2026-12-04T07:00:00Z").timestamp()},
+        });
+        let e = build("work", &ident, &record, Source::Live, now).unwrap();
+        assert_eq!(e.schema, "mcc-usage/1");
+        assert_eq!(e.measured_at, "2026-12-02T20:00:00Z");
+        assert_eq!(e.written_at, "2026-12-02T20:10:29Z");
+        assert_eq!(e.five_hour, None);
+        assert_eq!(
+            e.seven_day,
+            Some(ExportWindow {
+                used_percentage: 33.5,
+                resets_at: Some("2026-12-04T07:00:00Z".into())
+            })
+        );
+        assert_eq!(e.account_uuid.as_deref(), Some("acc"));
+
+        // No reset time: current for a whole window after it was measured.
+        let record = json!({
+            "updated_at": "2026-12-02T15:00:00Z",
+            "five_hour": {"used_percentage": 9, "resets_at": null},
+            "seven_day": {"used_percentage": 10},
+        });
+        let e = build("w", &Identity::default(), &record, Source::Statusline, now).unwrap();
+        assert_eq!(e.five_hour, None, "measured more than 5 hours ago");
+        assert_eq!(
+            e.seven_day,
+            Some(ExportWindow {
+                used_percentage: 10.0,
+                resets_at: None
+            })
+        );
+        // A window without a percentage is no window.
+        let record =
+            json!({"updated_at": "2026-12-02T20:00:00Z", "five_hour": {"resets_at": null}});
+        let e = build("w", &Identity::default(), &record, Source::Live, now).unwrap();
+        assert_eq!((e.five_hour, e.seven_day), (None, None));
+        // No time: nothing to export.
+        assert!(build("w", &Identity::default(), &json!({}), Source::Live, now).is_none());
+    }
+
+    #[test]
+    fn the_serialized_keys_are_the_schema_fields_in_order() {
+        let now = at("2026-12-02T20:10:29Z");
+        let record = json!({"updated_at": "2026-12-02T20:10:29Z",
+            "five_hour": {"used_percentage": 2.0, "resets_at": "2026-12-03T00:40:00Z"}});
+        let e = build(
+            "csdaisy",
+            &Identity::default(),
+            &record,
+            Source::Remote,
+            now,
+        )
+        .unwrap();
+        let v = serde_json::to_value(&e).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "schema",
+                "alias",
+                "account_uuid",
+                "org_uuid",
+                "org_type",
+                "measured_at",
+                "written_at",
+                "source",
+                "five_hour",
+                "seven_day"
+            ]
+        );
+        assert_eq!(v["source"], "remote");
+        assert_eq!(v["account_uuid"], Value::Null);
+    }
+
+    #[test]
+    fn state_account_reads_only_the_identifiers() {
+        let state_account = |f: &Path| read_state(f).unwrap().0;
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(".claude.json");
+        std::fs::write(
+            &f,
+            r#"{"projects":{"/x":{"history":[1,2,3]}},"oauthAccount":{"emailAddress":"me@x.io","accountUuid":"acc","organizationUuid":"org","organizationType":"claude_team","organizationName":"Acme","extra":{"a":1}}}"#,
+        )
+        .unwrap();
+        let StateRead::Account(a) = state_account(&f) else {
+            panic!("no account")
+        };
+        assert_eq!(a.uuid.as_deref(), Some("acc"));
+        assert_eq!(a.organization_uuid.as_deref(), Some("org"));
+        assert_eq!(a.organization_type.as_deref(), Some("claude_team"));
+        assert_eq!(a.organization, None);
+        // An odd field loses only itself.
+        std::fs::write(
+            &f,
+            r#"{"oauthAccount":{"accountUuid":5,"organizationUuid":"org"}}"#,
+        )
+        .unwrap();
+        let StateRead::Account(a) = state_account(&f) else {
+            panic!("no account")
+        };
+        assert_eq!(
+            (a.uuid, a.organization_uuid.as_deref()),
+            (None, Some("org"))
+        );
+        std::fs::write(&f, r#"{"oauthAccount":{}}"#).unwrap();
+        assert_eq!(state_account(&f), StateRead::NoAccount);
+        std::fs::write(&f, r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(state_account(&f), StateRead::NoAccount);
+        assert_eq!(
+            state_account(&d.path().join("missing")),
+            StateRead::NoAccount
+        );
+        // Half written: unreadable, not signed out.
+        std::fs::write(&f, r#"{"oauthAccount":{"accountUuid":"ac"#).unwrap();
+        assert_eq!(state_account(&f), StateRead::Unreadable);
+    }
+
+    const ACC_A: &str = r#"{"oauthAccount":{"accountUuid":"acc-aaaa","organizationUuid":"org-aaaa","organizationType":"claude_max"}}"#;
+    const ACC_B: &str = r#"{"oauthAccount":{"accountUuid":"acc-bbbb","organizationUuid":"org-bbbb","organizationType":"claude_max"}}"#;
+    const ACC_C: &str = r#"{"oauthAccount":{"accountUuid":"acc-cccc","organizationUuid":"org-cccc","organizationType":"claude_max"}}"#;
+
+    /// A sandbox home, with `~/.claude.json` naming `state`.
+    fn home(state: &str) -> (tempfile::TempDir, Paths) {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::new(d.path().to_path_buf());
+        std::fs::write(&paths.default_json, state).unwrap();
+        (d, paths)
+    }
+
+    /// Rewrite `f` in place with `text` (the same size here), its mtime set
+    /// back to `mtime`: as a change within one tick of a coarse clock.
+    fn rewrite_keeping_mtime(f: &Path, text: &str, mtime: SystemTime) {
+        std::fs::write(f, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(f)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    fn account_of(id: Option<Identity>) -> Option<String> {
+        id.and_then(|i| i.account_uuid)
+    }
+
+    #[test]
+    fn a_state_file_rewritten_between_read_and_write_is_read_again() {
+        // An in-session `/login` rewrites ~/.claude.json after the shim read
+        // it and before it remembered it: same size, same mtime. The
+        // fingerprint taken from the file read must not pass for the new
+        // file's, so the next refresh reads the new account.
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let mtime = std::fs::metadata(&paths.default_json)
+            .unwrap()
+            .modified()
+            .unwrap();
+        // A clock far enough ahead that every file has settled.
+        let later = || SystemTime::now() + Duration::from_secs(3600);
+        let f = paths.default_json.clone();
+        let read = identity_with(&paths, &cfg, "default", true, &later, &mut || {
+            rewrite_keeping_mtime(&f, ACC_B, mtime)
+        });
+        assert_eq!(account_of(read).as_deref(), Some("acc-aaaa"));
+        let memo = paths.profile_state_dir("default").join(IDENTITY_FILE);
+        assert!(memo.exists(), "what was read is remembered");
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().modified().unwrap(),
+            mtime,
+            "the rewrite left the mtime as it was"
+        );
+        let next = identity_with(&paths, &cfg, "default", true, &later, &mut || {});
+        assert_eq!(account_of(next).as_deref(), Some("acc-bbbb"));
+
+        // A new file renamed over it (atomic write) is a new file too.
+        let tmp = paths.home.join(".claude.json.tmp");
+        std::fs::write(&tmp, ACC_C).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        std::fs::rename(&tmp, &f).unwrap();
+        let next = identity_with(&paths, &cfg, "default", true, &later, &mut || {});
+        assert_eq!(account_of(next).as_deref(), Some("acc-cccc"));
+    }
+
+    #[test]
+    fn a_state_file_changing_twice_within_a_second_is_read_each_time() {
+        // With the real clock: a file changed less than 2 seconds ago is
+        // never remembered, whatever its fingerprint, so two changes in the
+        // same second are both seen.
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let f = paths.default_json.clone();
+        let mtime = std::fs::metadata(&f).unwrap().modified().unwrap();
+        let memo = paths.profile_state_dir("default").join(IDENTITY_FILE);
+        let now = &SystemTime::now;
+        let id = identity_with(&paths, &cfg, "default", true, now, &mut || {});
+        assert_eq!(account_of(id).as_deref(), Some("acc-aaaa"));
+        assert!(!memo.exists(), "a file just written is not remembered");
+        rewrite_keeping_mtime(&f, ACC_B, mtime);
+        let id = identity_with(&paths, &cfg, "default", true, now, &mut || {});
+        assert_eq!(account_of(id).as_deref(), Some("acc-bbbb"));
+        rewrite_keeping_mtime(&f, ACC_C, mtime);
+        let id = identity_with(&paths, &cfg, "default", true, now, &mut || {});
+        assert_eq!(account_of(id).as_deref(), Some("acc-cccc"));
+        assert!(!memo.exists());
+    }
+
+    #[test]
+    fn an_unchanged_settled_state_file_is_not_parsed_again() {
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let later = || SystemTime::now() + Duration::from_secs(3600);
+        let id = identity_with(&paths, &cfg, "default", true, &later, &mut || {});
+        assert_eq!(account_of(id).as_deref(), Some("acc-aaaa"));
+        // What is remembered is used: the file isn't read again (a tampered
+        // memo shows it). Without `remember` (mcc usage), it always is.
+        let memo = paths.profile_state_dir("default").join(IDENTITY_FILE);
+        let text = std::fs::read_to_string(&memo).unwrap();
+        assert!(!text.contains('@'), "{text}");
+        std::fs::write(&memo, text.replace("acc-aaaa", "acc-memo")).unwrap();
+        let id = identity_with(&paths, &cfg, "default", true, &later, &mut || {});
+        assert_eq!(account_of(id).as_deref(), Some("acc-memo"));
+        let id = identity_with(&paths, &cfg, "default", false, &later, &mut || {});
+        assert_eq!(account_of(id).as_deref(), Some("acc-aaaa"));
+        // A state file without all three identifiers is never remembered:
+        // the record could fill it differently next time.
+        std::fs::write(
+            &paths.default_json,
+            r#"{"oauthAccount":{"accountUuid":"acc-part"}}"#,
+        )
+        .unwrap();
+        let id = identity_with(&paths, &cfg, "default", true, &later, &mut || {});
+        assert_eq!(account_of(id).as_deref(), Some("acc-part"));
+        assert!(!memo.exists());
+    }
+
+    #[test]
+    fn an_unreadable_state_file_means_no_identity() {
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let later = || SystemTime::now() + Duration::from_secs(3600);
+        identity_with(&paths, &cfg, "default", true, &later, &mut || {}).unwrap();
+        std::fs::write(&paths.default_json, r#"{"oauthAccount":{"accountUu"#).unwrap();
+        assert_eq!(
+            identity_with(&paths, &cfg, "default", true, &later, &mut || {}),
+            None
+        );
+        let memo = paths.profile_state_dir("default").join(IDENTITY_FILE);
+        assert!(!memo.exists());
+    }
+
+    #[test]
+    fn a_fingerprint_settles_two_seconds_after_its_last_change() {
+        let fp = |mtime: i64, ctime: i64| Fingerprint {
+            dev: 1,
+            ino: 2,
+            len: 3,
+            mtime,
+            mtime_ns: 500,
+            ctime,
+            ctime_ns: 500,
+        };
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        assert!(!fp(100, 100).settled(at(100)));
+        assert!(!fp(100, 100).settled(at(101)));
+        assert!(fp(100, 100).settled(at(103)));
+        // A later ctime (an mtime set back) counts.
+        assert!(!fp(10, 100).settled(at(101)));
+        // A time in the future never has.
+        assert!(!fp(200, 200).settled(at(100)));
+    }
+
+    #[test]
+    fn a_session_is_after_a_switch_only_when_shown_to_be() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::new(d.path().to_path_buf());
+        let now = Utc::now();
+        let status = json!({"rate_limits": {}});
+        // Never switched: as before.
+        assert!(!predates_switch(&paths, "work", &status, now));
+        // Switched just now: this process's session (the test runner) is
+        // older.
+        mark_switched(&paths, "work", now).unwrap();
+        assert!(predates_switch(&paths, "work", &status, now));
+        // Switched long before anything here started: after it.
+        mark_switched(&paths, "work", at("2000-01-01T00:00:00Z")).unwrap();
+        assert!(!predates_switch(&paths, "work", &status, now));
+        // ...unless the status says the session is older than the switch.
+        let marker = paths.profile_state_dir("work").join(SWITCHED_FILE);
+        std::fs::write(
+            &marker,
+            format!("{}\n", iso(now - chrono::Duration::hours(1))),
+        )
+        .unwrap();
+        let old = json!({"cost": {"total_duration_ms": 2.0 * 3600.0 * 1000.0}});
+        assert!(predates_switch(&paths, "work", &old, now));
+        // A marker that can't be read: in doubt.
+        std::fs::write(&marker, "garbage").unwrap();
+        assert!(predates_switch(&paths, "work", &status, now));
+    }
+
+    #[test]
+    fn a_lookup_writes_nothing_once_the_account_changed_during_it() {
+        // `mcc usage --all` / `--remote`: the numbers were got after the
+        // lookup started, the export written later. A login or a switch in
+        // between must not pair the old account's numbers with the new
+        // account's identity.
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let now = Utc::now();
+        let record = json!({
+            "updated_at": iso(now),
+            "seven_day": {"used_percentage": 30, "resets_at": (now + chrono::Duration::days(2)).timestamp()},
+        });
+        let out = path(&paths, "default");
+        let write_live = |l: &Lookup| {
+            write(
+                &paths,
+                &cfg,
+                "default",
+                &record,
+                Source::Live,
+                now,
+                Guard::Own(l),
+            )
+            .unwrap();
+        };
+        let exported_account = || {
+            let e: Export = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+            e.account_uuid
+        };
+
+        // Signed in to B while A's numbers were looked up: nothing.
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        std::fs::write(&paths.default_json, ACC_B).unwrap();
+        write_live(&lookup);
+        assert!(!out.exists(), "A's numbers under B's identity");
+        // An alias the lookup didn't take: nothing.
+        let none = Lookup::start(&paths, &cfg, []);
+        write_live(&none);
+        assert!(!out.exists());
+        // The same account throughout: written.
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        write_live(&lookup);
+        assert_eq!(exported_account().as_deref(), Some("acc-bbbb"));
+
+        // Switched after the lookup started (`mcc default`), even back to
+        // the same account: nothing.
+        std::fs::remove_file(&out).unwrap();
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        mark_switched(&paths, "default", lookup.at + chrono::Duration::seconds(10)).unwrap();
+        write_live(&lookup);
+        assert!(!out.exists());
+        // Recorded to the whole second: just before the lookup is in doubt.
+        mark_switched(&paths, "default", lookup.at).unwrap();
+        write_live(&lookup);
+        assert!(!out.exists());
+        // A marker that can't be read: in doubt.
+        let marker = paths.profile_state_dir("default").join(SWITCHED_FILE);
+        std::fs::write(&marker, "garbage").unwrap();
+        write_live(&lookup);
+        assert!(!out.exists());
+        // Switched long before it: written.
+        mark_switched(&paths, "default", at("2000-01-01T00:00:00Z")).unwrap();
+        write_live(&lookup);
+        assert_eq!(exported_account().as_deref(), Some("acc-bbbb"));
+
+        // An identity in doubt when the lookup started: nothing.
+        std::fs::remove_file(&out).unwrap();
+        std::fs::write(&paths.default_json, r#"{"oauthAccount":{"accountUu"#).unwrap();
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        std::fs::write(&paths.default_json, ACC_B).unwrap();
+        write_live(&lookup);
+        assert!(!out.exists());
+        // The shim checks no lookup: unchanged.
+        let id = session_identity(&paths, &cfg, "default").unwrap();
+        write_for_session(&paths, "default", &id, &record, now).unwrap();
+        assert_eq!(exported_account().as_deref(), Some("acc-bbbb"));
+    }
+
+    #[test]
+    fn a_borrowed_point_is_exported_only_under_the_account_it_records() {
+        let (_d, paths) = home(ACC_B);
+        let cfg = Config::default();
+        let now = Utc::now();
+        let out = path(&paths, "default");
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        let borrowed = |record: &Value| {
+            let g = Guard::Borrowed(&lookup);
+            write(&paths, &cfg, "default", record, Source::Remote, now, g).unwrap();
+        };
+        let mut record = json!({
+            "updated_at": iso(now),
+            "seven_day": {"used_percentage": 30, "resets_at": (now + chrono::Duration::days(2)).timestamp()},
+        });
+        // No account recorded (an older mcc's cache): in doubt.
+        borrowed(&record);
+        assert!(!out.exists());
+        // Another account's numbers, matched to this profile by mistake.
+        let a = MeasuredBy {
+            account_uuid: "acc-aaaa".into(),
+            org_uuid: Some("org-aaaa".into()),
+        };
+        a.stamp(&mut record);
+        borrowed(&record);
+        assert!(!out.exists());
+        // The same account in another organization, or one not known.
+        let mut b = MeasuredBy {
+            account_uuid: "acc-bbbb".into(),
+            org_uuid: Some("org-aaaa".into()),
+        };
+        b.stamp(&mut record);
+        borrowed(&record);
+        assert!(!out.exists());
+        b.org_uuid = None;
+        b.stamp(&mut record);
+        assert_eq!(MeasuredBy::of_record(&record), Some(b.clone()));
+        borrowed(&record);
+        assert!(!out.exists());
+        // This profile's very account: written.
+        b.org_uuid = Some("org-bbbb".into());
+        b.stamp(&mut record);
+        borrowed(&record);
+        assert!(out.exists());
+        // What a lookup vouches for is what the record names.
+        assert_eq!(lookup.measured_by(&paths, &cfg, "default"), Some(b));
+        std::fs::write(&paths.default_json, ACC_A).unwrap();
+        assert_eq!(lookup.measured_by(&paths, &cfg, "default"), None);
+    }
+
+    #[test]
+    fn the_session_process_is_an_older_ancestor() {
+        let now = Utc::now();
+        let start = session_process_start(now).expect("macOS and Linux tell");
+        assert!(now - start > RECENT, "{start}");
+    }
+
+    #[test]
+    fn a_linux_proc_stat_line_gives_the_parent_name_and_start() {
+        let now = at("2026-12-02T20:00:00Z");
+        // Started 1000 s after boot (100 ticks a second), up 4600 s: an hour ago.
+        let stat = "4242 (node (claude)) S 4200 4242 4242 0 -1 4194560 1 0 0 0 1 2 0 0 20 0 11 0 100000 1 2 3";
+        let p = linux_process(stat, "4600.00 9000.00\n", 100.0, now).unwrap();
+        assert_eq!(p.parent, 4200);
+        assert_eq!(p.name, "node (claude)");
+        assert_eq!(p.start, at("2026-12-02T19:00:00Z"));
+        assert!(linux_process("4242 (x) S", "1.0", 100.0, now).is_none());
+        assert!(linux_process("garbage", "1.0", 100.0, now).is_none());
+    }
+}

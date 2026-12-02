@@ -33,6 +33,7 @@ use crate::metrics::{self, Provider};
 use crate::paths::Paths;
 use crate::ui;
 use crate::usage::{self, DeadlineSource, LoginDeadline, Reason, Status, Usage, Window};
+use crate::usage_export::Lookup;
 
 /// Printed on stderr each time `mcc usage --all` looks every account's
 /// usage up live (even with `--quiet`; never with `MCC_NO_USAGE`).
@@ -156,6 +157,13 @@ struct Entry {
         deserialize_with = "de_own_time"
     )]
     own_updated_at: Option<Option<DateTime<Utc>>>,
+    /// For the machine reading this one (#152): the account that measured
+    /// the row's numbers ([`Usage::measured_by`]), when known, so they are
+    /// exported there only under that account. Only in a
+    /// `--machine-protocol` answer; left out everywhere else, and absent
+    /// from an older mcc's (then in doubt: never exported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    measured_by: Option<crate::usage_export::MeasuredBy>,
     /// `api_key` for an API-key profile (#132), shown apart, without
     /// windows; its `usage` has its estimated spend and budget. Left out
     /// of the JSON for every other row.
@@ -210,6 +218,7 @@ impl Entry {
                 .map(|e| usage::account_id(e, seat.organization_uuid.as_deref())),
             also_on: None,
             own_updated_at: None,
+            measured_by: None,
             usage: Usage::default(),
             last_activity: metrics::last_activity(dir).map(DateTime::<Utc>::from),
             login_expires_at: None,
@@ -251,6 +260,7 @@ impl Entry {
             account_id: None,
             also_on: None,
             own_updated_at: None,
+            measured_by: None,
             auth: None,
             local_reason: None,
             config_dir: PathBuf::new(),
@@ -280,6 +290,7 @@ impl Entry {
         if let Some(own) = self.own_updated_at.take() {
             self.usage.own_updated_at = Some(own);
         }
+        self.usage.measured_by = self.measured_by.take();
         if machines::drop_future_time(&mut self.usage, now) {
             crate::log::write(
                 "WARN",
@@ -340,6 +351,25 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
             .into());
     }
     let protocol = args.machine_protocol;
+    // Accounts are matched across machines (#130) only where machines are
+    // read, or for the machine reading this one; nowhere else.
+    let fan_out = fans_out(cfg, args);
+    // Where numbers may be saved and exported (#152), each profile's
+    // account as it is before anything is looked up, read or received
+    // (the rows below name their account too): an account that changes
+    // meanwhile gets no export.
+    let export_lookup = if (args.all || fan_out) && !usage::disabled_by_env() {
+        let names: Vec<&str> = match args.profile.as_deref() {
+            None => std::iter::once("default")
+                .chain(cfg.profiles.keys().map(String::as_str))
+                .collect(),
+            Some("default" | "claude") => vec!["default"],
+            Some(name) => vec![name],
+        };
+        Lookup::start(paths, cfg, names)
+    } else {
+        Lookup::start(paths, cfg, [])
+    };
     // `--only` names profiles of this machine alone: Devin is left out.
     let with_devin =
         (args.profile.is_none() || devin_only) && args.only.is_none() && devin::detected(paths);
@@ -362,9 +392,6 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
         e.is_global_default = e.is_default;
     }
 
-    // Accounts are matched across machines (#130) only where machines are
-    // read, or for the machine reading this one; nowhere else.
-    let fan_out = fans_out(cfg, args);
     if !fan_out && !protocol {
         for e in &mut entries {
             e.account_id = None;
@@ -402,7 +429,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
         crate::log::write("INFO", "usage not fetched: MCC_NO_USAGE is set");
     } else if fan_out {
         let (views, own, stopped) =
-            lookup_with_machines(paths, cfg, args, &mut entries, with_devin);
+            lookup_with_machines(paths, cfg, args, &export_lookup, &mut entries, with_devin);
         machines = Some(views);
         local_updated = own;
         interrupted = stopped;
@@ -424,7 +451,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
             // what is shown and saved.
             interrupted = crate::refresh::refresh_expired(paths, cfg, &targets, &mut found);
             // So that `mcc usage` without --all shows these numbers next time.
-            usage::save_to_cache(paths, &targets, &found);
+            usage::save_to_cache(paths, cfg, &export_lookup, &targets, &mut found);
         }
         if protocol {
             // So the machine reading this one can tell which numbers are newer.
@@ -488,6 +515,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
     if protocol {
         for e in &mut entries {
             e.own_updated_at = e.usage.own_updated_at;
+            e.measured_by = e.usage.measured_by.clone();
         }
     }
 
@@ -734,11 +762,13 @@ fn ser_error<S: serde::Serializer>(e: &Option<MachineError>, s: S) -> Result<S::
 /// of an account gets its newest numbers from any machine, which are saved
 /// to this machine's cache when newer. Returns the other machines' tables,
 /// this machine's own last update (from its own numbers, before any are
-/// replaced), and whether Ctrl+C stopped a refresh here.
+/// replaced), and whether Ctrl+C stopped a refresh here. Exports are
+/// written only for accounts unchanged since `export_lookup`.
 fn lookup_with_machines(
     paths: &Paths,
     cfg: &Config,
     args: &UsageArgs,
+    export_lookup: &Lookup,
     entries: &mut [Entry],
     with_devin: bool,
 ) -> (Vec<MachineView>, Option<DateTime<Utc>>, bool) {
@@ -838,7 +868,7 @@ fn lookup_with_machines(
                 usage::fetch_all(&live_targets)
             };
             interrupted = crate::refresh::refresh_expired(paths, cfg, &live_targets, &mut found);
-            usage::save_to_cache(paths, &live_targets, &found);
+            usage::save_to_cache(paths, cfg, export_lookup, &live_targets, &mut found);
             usage::stamp_live(&mut found, Utc::now());
             // After the stamp: numbers this run saves later are never newer.
             usage::record_live_outcomes(paths, &live_targets, &found, Utc::now());
@@ -891,7 +921,7 @@ fn lookup_with_machines(
         .iter()
         .filter_map(|e| machines::own_time(&e.usage))
         .max();
-    merge_accounts(paths, entries, &mut views, args.all);
+    merge_accounts(paths, cfg, export_lookup, entries, &mut views, args.all);
     (views, local_updated, interrupted)
 }
 
@@ -913,9 +943,13 @@ fn mark_local_failures(paths: &Paths, entries: &mut [Entry]) {
 /// status line show them too. A row of this machine whose own lookup
 /// failed for want of a login keeps that reason beside the numbers it
 /// borrows (#148); an expired token only after `--all` (`refreshed`) had
-/// Claude Code try to refresh it.
+/// Claude Code try to refresh it. The usage export of a saved point is
+/// written only when its profile's account is unchanged since
+/// `export_lookup`.
 fn merge_accounts(
     paths: &Paths,
+    cfg: &Config,
+    export_lookup: &Lookup,
     entries: &mut [Entry],
     views: &mut [MachineView],
     refreshed: bool,
@@ -999,7 +1033,7 @@ fn merge_accounts(
     for e in entries.iter_mut() {
         update(LOCAL_MACHINE, e);
         if e.account_id.is_some() {
-            usage::save_point(paths, &e.name, &e.usage);
+            usage::save_point(paths, cfg, export_lookup, &e.name, &e.usage);
         }
     }
     for v in views.iter_mut() {
@@ -1446,6 +1480,7 @@ mod tests {
             account_id: None,
             also_on: None,
             own_updated_at: None,
+            measured_by: None,
             auth: None,
             local_reason: None,
             config_dir: PathBuf::new(),
@@ -1606,6 +1641,7 @@ mod tests {
             est_cost_usd: None,
             budget_usd: None,
             own_updated_at: None,
+            measured_by: None,
         };
         let mut entries = [
             entry("default", Some("me@example.com"), ok),

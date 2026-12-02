@@ -751,6 +751,25 @@ pub fn seed_usage_cache(
     );
 }
 
+/// [`seed_usage_cache`], the record naming the account that measured it
+/// (`account_uuid`, `org_uuid`), as the shim and `mcc usage --all` write it
+/// (#152).
+pub fn seed_usage_cache_by(
+    sb: &Sandbox,
+    profile: &str,
+    (account_uuid, org_uuid): (&str, &str),
+    five_hour: Option<(f64, i64)>,
+    seven_day: Option<(f64, i64)>,
+    updated_secs_ago: i64,
+) {
+    seed_usage_cache(sb, profile, five_hour, seven_day, updated_secs_ago);
+    let rel = format!(".mcc/state/{profile}/usage.json");
+    let mut record = json(sb.read(&rel).as_bytes());
+    record["account_uuid"] = serde_json::json!(account_uuid);
+    record["org_uuid"] = serde_json::json!(org_uuid);
+    sb.write(&rel, &serde_json::to_string_pretty(&record).unwrap());
+}
+
 /// default + `work` logged in (each with its own token), `lab` logged out,
 /// with the live usage lookup on.
 pub fn usage_sandbox() -> Sandbox {

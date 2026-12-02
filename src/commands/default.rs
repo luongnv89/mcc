@@ -543,7 +543,12 @@ fn switch_side(
         }
         let step = steps.start(&format!("Sign {shown} out"));
         crate::log::write("INFO", &format!("default: {} auth logout", side.name()));
-        match side.logout(bin, paths) {
+        let signed_out = side.logout(bin, paths);
+        // An error here may have changed nothing: only the sign-in stamps.
+        if signed_out.is_ok() {
+            mark_switched(paths, side.name());
+        }
+        match signed_out {
             Ok(true) => step.ok(""),
             Ok(false) => {
                 step.warn("`claude auth logout` failed; the sign-in replaces the login anyway")
@@ -564,7 +569,9 @@ fn switch_side(
             "Sign {shown} in{target} (complete the sign-in in your browser)"
         ));
         crate::log::write("INFO", &format!("default: {} auth login", side.name()));
-        let finished = match side.login(bin, paths, opts) {
+        let signed_in = side.login(bin, paths, opts);
+        mark_switched(paths, side.name());
+        let finished = match signed_in {
             Ok(f) => f,
             Err(e) => {
                 step.fail("");
@@ -622,11 +629,22 @@ fn onboarded(state_json: &Path) {
 }
 
 /// Forget what mcc cached about `name`'s old account: its usage, its
-/// saved login (#148), and a failed token refresh.
+/// usage export and the identity remembered for it (#152, so the old
+/// account's numbers never show under the new one's identity; the next
+/// status-line refresh or `mcc usage --all` writes it again), its saved
+/// login (#148), and a failed token refresh. Marks the switch too.
 fn forget_account_state(paths: &Paths, name: &str) {
+    mark_switched(paths, name);
+    if let Err(e) = crate::usage_export::remove(paths, name) {
+        crate::log::write(
+            "WARN",
+            &format!("default: could not remove the usage export of {name}: {e:#}"),
+        );
+    }
     let dir = paths.profile_state_dir(name);
     for file in [
         super::statusline::USAGE_FILE,
+        crate::usage_export::IDENTITY_FILE,
         crate::usage::LOGIN_FILE,
         refresh::FAILED_AT_FILE,
     ] {
@@ -639,6 +657,19 @@ fn forget_account_state(paths: &Paths, name: &str) {
                 &format!("default: could not remove {}: {e}", path.display()),
             );
         }
+    }
+}
+
+/// Record that `name`'s account changed now (#152): the status-line shim
+/// writes nothing for a Claude Code session started before, which may
+/// still be signed in to the old account. Stamped again after each
+/// sign-out and sign-in, so the last one counts.
+fn mark_switched(paths: &Paths, name: &str) {
+    if let Err(e) = crate::usage_export::mark_switched(paths, name, chrono::Utc::now()) {
+        crate::log::write(
+            "WARN",
+            &format!("default: could not record the account switch of {name}: {e:#}"),
+        );
     }
 }
 

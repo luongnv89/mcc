@@ -36,6 +36,9 @@ pub struct Paths {
     /// profile directory, in a 0700 directory. mcc writes each once and
     /// never reads it again; Claude Code reads it through `apiKeyHelper`.
     pub keys_dir: PathBuf,
+    /// The usage export (#152): `share/usage/<alias>.json`, schema
+    /// `mcc-usage/1`, which other local apps read. Not `shared_dir`.
+    pub share_usage_dir: PathBuf,
     pub local_bin: PathBuf,
     /// The Devin CLI's login: `$XDG_DATA_HOME/devin/credentials.toml`, else
     /// `~/.local/share/devin/credentials.toml` (see [`devin_credentials`]).
@@ -78,6 +81,7 @@ impl Paths {
             state_dir: mcc_dir.join("state"),
             providers_dir: mcc_dir.join("providers"),
             keys_dir: mcc_dir.join("keys"),
+            share_usage_dir: mcc_dir.join("share").join("usage"),
             local_bin: home.join(".local").join("bin"),
             devin_credentials: devin_credentials(&home, None),
             home,
