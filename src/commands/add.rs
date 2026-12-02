@@ -929,8 +929,14 @@ fn clone_setup(
     if plugins::in_link(link) {
         rw = rw.sharing_plugins();
     }
-    let (plan, consent) =
-        super::sync::plan_asking(alias, &BTreeSet::new(), None, false, ask, &mut |approved| {
+    let (plan, consent) = super::sync::plan_asking(
+        "the default",
+        alias,
+        &BTreeSet::new(),
+        None,
+        false,
+        ask,
+        &mut |approved| {
             copy::plan_with(
                 &paths.default_dir,
                 &paths.default_json,
@@ -943,7 +949,8 @@ fn clone_setup(
                     ..copy::Base::default()
                 },
             )
-        })?;
+        },
+    )?;
     super::sync::report_secrets(&consent, &format!("mcc sync {alias}"));
     for rel in &plan.unreadable {
         ui::warn(&format!(

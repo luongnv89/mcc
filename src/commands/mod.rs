@@ -24,6 +24,7 @@ pub mod share;
 pub mod status;
 pub mod statusline;
 pub mod sync;
+pub mod sync_pair;
 pub mod usage;
 
 use std::io::Write;
