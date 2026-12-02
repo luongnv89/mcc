@@ -3481,6 +3481,7 @@ fn sync_with_copies_changes_both_ways_and_reports_each_profile() {
     sb.write(".mcc/profiles/b/commands/deploy.md", "deploy edited in b");
     let mut s = json(sb.read(".mcc/profiles/a/settings.json").as_bytes());
     s["env"] = serde_json::json!({"FROM_A": "1"});
+    s["apiKeyHelper"] = serde_json::json!("~/bin/a-key");
     sb.write(".mcc/profiles/a/settings.json", &s.to_string());
     let mut s = json(sb.read(".mcc/profiles/b/settings.json").as_bytes());
     s["outputStyle"] = serde_json::json!("terse");
@@ -3529,6 +3530,9 @@ fn sync_with_copies_changes_both_ways_and_reports_each_profile() {
     let b = json(sb.read(".mcc/profiles/b/settings.json").as_bytes());
     assert_eq!(a["outputStyle"], "terse");
     assert_eq!(b["env"]["FROM_A"], "1");
+    // An account-bound key never leaves its profile.
+    assert!(b.get("apiKeyHelper").is_none(), "{b}");
+    assert!(!out.contains("apiKeyHelper"), "{out}");
     // Each keeps its own paths.
     let home = sb.home().display().to_string();
     assert!(
@@ -3858,6 +3862,49 @@ fn sync_with_rolls_back_both_profiles_when_one_fails() {
     assert_eq!(sb.read(".mcc/profiles/a/CLAUDE.md"), "# b's rules\n");
     assert_eq!(sb.read(".mcc/profiles/a/agents/mine.md"), "mine");
     assert_eq!(sb.read(".mcc/profiles/b/skills/gamma/SKILL.md"), "gamma");
+}
+
+/// One profile lost its record of the pair (deleted, or a new profile under
+/// the peer's alias): neither record is used, so what they have differently
+/// is a conflict in both, not the other side's to take.
+#[test]
+fn sync_with_uses_the_pair_records_only_when_both_have_them() {
+    let sb = pair_sandbox();
+    pair_sync(&sb, &[]);
+    let rel = ".mcc/profiles/b/.mcc-sync.json";
+    let mut m = json(sb.read(rel).as_bytes());
+    m.as_object_mut().unwrap().remove("pairs");
+    sb.write(rel, &m.to_string());
+    sb.write(".mcc/profiles/b/CLAUDE.md", "# b's rules\n");
+    let out = pair_sync(&sb, &[]);
+    assert_eq!(out.matches("! CLAUDE.md (conflict").count(), 2, "{out}");
+    assert_eq!(sb.read(".mcc/profiles/a/CLAUDE.md"), "# my rules\n");
+    assert_eq!(sb.read(".mcc/profiles/b/CLAUDE.md"), "# b's rules\n");
+}
+
+/// A file one profile has where the other has a folder is replaced by the
+/// folder only once confirmed (`--yes`), and backed up first.
+#[test]
+fn sync_with_replaces_a_file_by_a_folder_only_when_confirmed() {
+    let sb = pair_sandbox();
+    pair_sync(&sb, &[]);
+    sb.write(".mcc/profiles/a/skills/delta/SKILL.md", "delta");
+    sb.write(".mcc/profiles/b/skills/delta", "b's file");
+    sb.mcc()
+        .args(["sync", "a", "--with", "b"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--yes"));
+    assert_eq!(sb.read(".mcc/profiles/b/skills/delta"), "b's file");
+    pair_sync(&sb, &["--yes"]);
+    assert_eq!(sb.read(".mcc/profiles/b/skills/delta/SKILL.md"), "delta");
+    let backups = tree(&sb, ".mcc/profiles/b/.mcc-backup");
+    assert!(
+        backups
+            .iter()
+            .any(|(k, v)| k.ends_with("skills/delta") && v == "b's file"),
+        "{backups:?}"
+    );
 }
 
 /// Both records say a path is as the pair wrote it, yet the two profiles
