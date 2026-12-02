@@ -12,10 +12,11 @@
 //! Devin get none.
 //!
 //! The shim calls [`write`] many times a minute, so it is bounded and
-//! lock-free: one small read of the config (already loaded by the caller),
-//! at most one read of the profile's state file, parsed for the three
-//! identity fields only, and one atomic write. It never logs, and the
-//! callers ignore its errors.
+//! lock-free: the config is the one the caller already loaded; the
+//! profile's state file is parsed (for its identifiers only, the rest
+//! skipped) only when it or the config changed since the last export, else
+//! the export's identity is kept; then one atomic write. It never logs, and
+//! the callers ignore its errors.
 //!
 //! The contract (README, `docs/mcc-usage-1.schema.json`): fields are only
 //! ever added; a change that breaks readers bumps the `schema` major.
@@ -154,12 +155,27 @@ pub fn identity(paths: &Paths, cfg: &Config, alias: &str) -> Identity {
             None => (None, paths.profile_dir(alias).join(".claude.json")),
         }
     };
+    if let Some(same) = unchanged(paths, alias, &state_json) {
+        return same;
+    }
     let of_record = |r: Option<Account>| r.as_ref().map(Identity::of).unwrap_or_default();
     match state_account(&state_json) {
         StateRead::Account(s) => Identity::of(&s.or_recorded(recorded)),
         StateRead::NoAccount => of_record(recorded),
         StateRead::Unreadable => previous(paths, alias).unwrap_or_else(|| of_record(recorded)),
     }
+}
+
+/// The identity in `alias`'s current export when neither the state file
+/// nor `config.toml` changed since it was written, so the shim doesn't
+/// parse a state file of several megabytes on every refresh for nothing.
+fn unchanged(paths: &Paths, alias: &str, state_json: &Path) -> Option<Identity> {
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let exported = mtime(&path(paths, alias))?;
+    let newer = |p: &Path| mtime(p).is_some_and(|t| exported > t);
+    (newer(state_json) && newer(&paths.config_file))
+        .then(|| previous(paths, alias))
+        .flatten()
 }
 
 /// The identity in `alias`'s current export, if any.

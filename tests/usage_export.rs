@@ -252,6 +252,36 @@ fn the_state_files_login_wins_and_the_record_only_fills_its_gaps() {
 }
 
 #[test]
+fn an_unchanged_state_file_is_not_parsed_again() {
+    let sb = sandbox();
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert_eq!(export(&sb, "work")["account_uuid"], "acc-work");
+    let state = sb.path(".mcc/profiles/work/.claude.json");
+    let set_mtime = |t: std::time::SystemTime| {
+        std::fs::File::options()
+            .write(true)
+            .open(&state)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    };
+    let now = std::time::SystemTime::now();
+    // Another account in a state file older than the export: not read,
+    // the exported identity stands.
+    sb.write(
+        ".mcc/profiles/work/.claude.json",
+        r#"{"oauthAccount":{"emailAddress":"x@example.com","accountUuid":"acc-x"}}"#,
+    );
+    set_mtime(now - Duration::from_secs(3600));
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert_eq!(export(&sb, "work")["account_uuid"], "acc-work");
+    // Changed since: read again.
+    set_mtime(now + Duration::from_secs(5));
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert_eq!(export(&sb, "work")["account_uuid"], "acc-x");
+}
+
+#[test]
 fn a_directory_mcc_no_longer_manages_gets_no_export() {
     // A deleted profile's session still running: its directory is under
     // ~/.mcc/profiles but no longer registered.
@@ -499,6 +529,22 @@ fn switching_the_default_account_drops_the_old_accounts_exports() {
     // The next refresh writes the new account's.
     render(&sb, None, &status(), "022");
     export(&sb, "default");
+}
+
+#[test]
+fn signing_the_default_in_to_a_new_account_drops_its_export() {
+    let sb = Sandbox::new();
+    sb.seed_default();
+    sb.sign_in(".claude", ".claude.json", "me@home.test");
+    sb.mcc().args(["statusline", "install"]).assert().success();
+    render(&sb, None, &status(), "022");
+    assert!(sb.exists(&export_rel("default")));
+    sb.mcc()
+        .env("FAKE_PER_DIR", "1")
+        .args(["default", "--new", "--email", "new@else.test", "-y"])
+        .assert()
+        .success();
+    assert!(!sb.exists(&export_rel("default")));
 }
 
 #[test]
