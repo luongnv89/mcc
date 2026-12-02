@@ -228,6 +228,13 @@ pub struct Usage {
     /// another machine's. Never part of this JSON.
     #[serde(skip)]
     pub own_updated_at: Option<Option<DateTime<Utc>>>,
+    /// The account that measured these numbers, as their cache record
+    /// names it (#152), so that they are exported only under that account
+    /// wherever the `--remote` merge saves them. `None` when not known (a
+    /// cache an older mcc wrote). Never part of this JSON: another machine
+    /// gets it beside the row, in a `--machine-protocol` answer.
+    #[serde(skip)]
+    pub measured_by: Option<crate::usage_export::MeasuredBy>,
 }
 
 impl Usage {
@@ -244,6 +251,7 @@ impl Usage {
             est_cost_usd: None,
             budget_usd: None,
             own_updated_at: None,
+            measured_by: None,
         }
     }
 
@@ -260,6 +268,7 @@ impl Usage {
             est_cost_usd: None,
             budget_usd: None,
             own_updated_at: None,
+            measured_by: None,
         }
     }
 
@@ -1177,6 +1186,7 @@ fn read_cached(path: &Path, now: DateTime<Utc>) -> Usage {
     if let Some(own) = v.get(OWN_UPDATED_AT) {
         u.own_updated_at = Some(timestamp(own));
     }
+    u.measured_by = crate::usage_export::MeasuredBy::of_record(&v);
     u
 }
 
@@ -1203,9 +1213,12 @@ const OWN_UPDATED_AT: &str = "own_updated_at";
 /// them too. Only when they are newer than what is cached there: an older
 /// point is never written over a newer one, nor given a newer time.
 /// Numbers from another machine keep this machine's own time beside them
-/// ([`Usage::own_updated_at`]). The export is written only when `name`'s
+/// ([`Usage::own_updated_at`]), and the account that measured them
+/// ([`Usage::measured_by`]). The export is written only when `name`'s
 /// account is still the one `lookup` (taken before the numbers were read
-/// or received) recorded. `true` when saved; a failed write is logged.
+/// or received) recorded, and is the one that measured them
+/// ([`crate::usage_export::Guard::Borrowed`]). `true` when saved; a failed
+/// write is logged.
 pub fn save_point(
     paths: &Paths,
     cfg: &crate::config::Config,
@@ -1231,13 +1244,18 @@ pub fn save_point(
         let own = own.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         map.insert(OWN_UPDATED_AT.into(), serde_json::json!(own));
     }
+    // Whose numbers they are goes with them (#152).
+    if let Some(m) = &u.measured_by {
+        m.stamp(&mut record);
+    }
     match crate::commands::statusline::write_json(&path, &record) {
         Ok(()) => {
             crate::log::write(
                 "INFO",
                 &format!("usage {name}: newer numbers of its account saved to the cache"),
             );
-            export(paths, cfg, lookup, name, &record, export_source(u));
+            let guard = crate::usage_export::Guard::Borrowed(lookup);
+            export(paths, cfg, guard, name, &record, export_source(u));
             true
         }
         Err(e) => {
@@ -1253,22 +1271,29 @@ pub fn save_point(
 /// Save each live result that has usage to the statusline cache
 /// (`~/.mcc/state/<name>/usage.json`), as the record `mcc statusline` writes,
 /// so a later `mcc usage` without `--all` shows it with its age. An
-/// unavailable result leaves that profile's cache as it was. Its usage
-/// export is written only when the profile's account is still the one
-/// `lookup` (taken before the lookups) recorded. Best effort: a failed
-/// write is logged, never an error.
+/// unavailable result leaves that profile's cache as it was. When the
+/// profile's account is still the one `lookup` (taken before the lookups)
+/// recorded, the record and the result name it ([`Usage::measured_by`])
+/// and its usage export is written. Best effort: a failed write is logged,
+/// never an error.
 pub fn save_to_cache(
     paths: &Paths,
     cfg: &crate::config::Config,
     lookup: &crate::usage_export::Lookup,
     targets: &[Target],
-    all: &[Usage],
+    all: &mut [Usage],
 ) {
     let now = Utc::now();
     for (t, u) in targets.iter().zip(all) {
-        let Some(record) = cache_record(&t.name, u, now) else {
+        let Some(mut record) = cache_record(&t.name, u, now) else {
             continue;
         };
+        if !t.api_key {
+            u.measured_by = lookup.measured_by(paths, cfg, &t.name);
+            if let Some(m) = &u.measured_by {
+                m.stamp(&mut record);
+            }
+        }
         let path = paths.profile_state_dir(&t.name).join(USAGE_FILE);
         match crate::commands::statusline::write_json(&path, &record) {
             Ok(()) => {
@@ -1277,7 +1302,7 @@ pub fn save_to_cache(
                     export(
                         paths,
                         cfg,
-                        lookup,
+                        crate::usage_export::Guard::Own(lookup),
                         &t.name,
                         &record,
                         crate::usage_export::Source::Live,
@@ -1308,19 +1333,17 @@ fn export_source(u: &Usage) -> crate::usage_export::Source {
 }
 
 /// Write `name`'s usage export (#152) from the cache `record` just saved,
-/// unless its account changed since `lookup`; a failure is logged, never
-/// an error.
+/// as `guard` allows; a failure is logged, never an error.
 fn export(
     paths: &Paths,
     cfg: &crate::config::Config,
-    lookup: &crate::usage_export::Lookup,
+    guard: crate::usage_export::Guard<'_>,
     name: &str,
     record: &Value,
     source: crate::usage_export::Source,
 ) {
     let now = Utc::now();
-    if let Err(e) = crate::usage_export::write(paths, cfg, name, record, source, now, Some(lookup))
-    {
+    if let Err(e) = crate::usage_export::write(paths, cfg, name, record, source, now, guard) {
         crate::log::write(
             "WARN",
             &format!("usage {name}: usage export not written: {e:#}"),

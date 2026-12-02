@@ -157,6 +157,13 @@ struct Entry {
         deserialize_with = "de_own_time"
     )]
     own_updated_at: Option<Option<DateTime<Utc>>>,
+    /// For the machine reading this one (#152): the account that measured
+    /// the row's numbers ([`Usage::measured_by`]), when known, so they are
+    /// exported there only under that account. Only in a
+    /// `--machine-protocol` answer; left out everywhere else, and absent
+    /// from an older mcc's (then in doubt: never exported).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    measured_by: Option<crate::usage_export::MeasuredBy>,
     /// `api_key` for an API-key profile (#132), shown apart, without
     /// windows; its `usage` has its estimated spend and budget. Left out
     /// of the JSON for every other row.
@@ -211,6 +218,7 @@ impl Entry {
                 .map(|e| usage::account_id(e, seat.organization_uuid.as_deref())),
             also_on: None,
             own_updated_at: None,
+            measured_by: None,
             usage: Usage::default(),
             last_activity: metrics::last_activity(dir).map(DateTime::<Utc>::from),
             login_expires_at: None,
@@ -252,6 +260,7 @@ impl Entry {
             account_id: None,
             also_on: None,
             own_updated_at: None,
+            measured_by: None,
             auth: None,
             local_reason: None,
             config_dir: PathBuf::new(),
@@ -281,6 +290,7 @@ impl Entry {
         if let Some(own) = self.own_updated_at.take() {
             self.usage.own_updated_at = Some(own);
         }
+        self.usage.measured_by = self.measured_by.take();
         if machines::drop_future_time(&mut self.usage, now) {
             crate::log::write(
                 "WARN",
@@ -441,7 +451,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
             // what is shown and saved.
             interrupted = crate::refresh::refresh_expired(paths, cfg, &targets, &mut found);
             // So that `mcc usage` without --all shows these numbers next time.
-            usage::save_to_cache(paths, cfg, &export_lookup, &targets, &found);
+            usage::save_to_cache(paths, cfg, &export_lookup, &targets, &mut found);
         }
         if protocol {
             // So the machine reading this one can tell which numbers are newer.
@@ -505,6 +515,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
     if protocol {
         for e in &mut entries {
             e.own_updated_at = e.usage.own_updated_at;
+            e.measured_by = e.usage.measured_by.clone();
         }
     }
 
@@ -857,7 +868,7 @@ fn lookup_with_machines(
                 usage::fetch_all(&live_targets)
             };
             interrupted = crate::refresh::refresh_expired(paths, cfg, &live_targets, &mut found);
-            usage::save_to_cache(paths, cfg, export_lookup, &live_targets, &found);
+            usage::save_to_cache(paths, cfg, export_lookup, &live_targets, &mut found);
             usage::stamp_live(&mut found, Utc::now());
             // After the stamp: numbers this run saves later are never newer.
             usage::record_live_outcomes(paths, &live_targets, &found, Utc::now());
@@ -1469,6 +1480,7 @@ mod tests {
             account_id: None,
             also_on: None,
             own_updated_at: None,
+            measured_by: None,
             auth: None,
             local_reason: None,
             config_dir: PathBuf::new(),
@@ -1629,6 +1641,7 @@ mod tests {
             est_cost_usd: None,
             budget_usd: None,
             own_updated_at: None,
+            measured_by: None,
         };
         let mut entries = [
             entry("default", Some("me@example.com"), ok),

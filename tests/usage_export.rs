@@ -11,8 +11,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{
-    HOUR_MS, Sandbox, UsageStub, json, now_ms, seed_usage_cache, stdout_of, usage_sandbox,
-    usage_stub, with_profile,
+    HOUR_MS, Sandbox, UsageStub, json, now_ms, seed_usage_cache, seed_usage_cache_by, stdout_of,
+    usage_sandbox, usage_stub, with_profile,
 };
 use serde_json::{Value, json};
 
@@ -443,12 +443,37 @@ fn machine(email: &str, token: &str) -> Sandbox {
     sb
 }
 
+/// Ann's account and organization, as her state files and caches name it.
+const ANN: (&str, &str) = ("acc-ann", "org-ann");
+
+/// [`machine`], its `~/.claude.json` naming the account `(uuid, org)` too.
+fn machine_of(email: &str, token: &str, (uuid, org): (&str, &str)) -> Sandbox {
+    let sb = machine(email, token);
+    let mut state = json(sb.read(".claude.json").as_bytes());
+    state["oauthAccount"]["accountUuid"] = json!(uuid);
+    state["oauthAccount"]["organizationUuid"] = json!(org);
+    sb.write(".claude.json", &state.to_string());
+    sb
+}
+
+/// `mcc usage --json-v2 --remote` on `local`, nothing looked up live.
+fn remote_merge(local: &Sandbox) {
+    let stub = UsageStub::start(|_| (500, "{}".into()));
+    stdout_of(
+        local
+            .mcc()
+            .env("MCC_USAGE_URL", &stub.url)
+            .args(["usage", "--json-v2", "--remote"]),
+    );
+    assert!(stub.requests().is_empty(), "nothing looked up live");
+}
+
 #[test]
 fn the_remote_merge_writes_a_remote_export_with_the_other_machines_time() {
-    let local = machine("ann@example.com", "tok-1");
-    let lab = machine("ann@example.com", "tok-2");
+    let local = machine_of("ann@example.com", "tok-1", ANN);
+    let lab = machine_of("ann@example.com", "tok-2", ANN);
     seed_usage_cache(&local, "default", None, Some((20.0, 86400)), 30 * 60);
-    seed_usage_cache(&lab, "default", None, Some((70.0, 86400)), 60);
+    seed_usage_cache_by(&lab, "default", ANN, None, Some((70.0, 86400)), 60);
     local.add_machine("lab", "lab-host", Some(&lab), None);
     let stub = UsageStub::start(|_| (500, "{}".into()));
     stdout_of(
@@ -460,6 +485,7 @@ fn the_remote_merge_writes_a_remote_export_with_the_other_machines_time() {
     let d = export(&local, "default");
     assert_eq!(d["source"], "remote");
     assert_eq!(d["seven_day"]["used_percentage"], 70.0);
+    assert_eq!(d["account_uuid"], ANN.0);
     let theirs = json(lab.read(".mcc/state/default/usage.json").as_bytes());
     assert_eq!(d["measured_at"], theirs["updated_at"]);
     assert_ne!(d["written_at"], d["measured_at"]);
@@ -476,6 +502,75 @@ fn the_remote_merge_writes_a_remote_export_with_the_other_machines_time() {
             .args(["usage", "--json-v2", "--remote"]),
     );
     assert!(!local.exists(&export_rel("default")));
+}
+
+#[test]
+fn the_remote_merge_exports_no_point_that_records_another_account() {
+    // Lab's cache was written while its default was signed in to another
+    // account; its state file names Ann now (a `/login` that left the
+    // cache), so its row is matched to Ann's. The numbers are saved here as
+    // before, but never exported under Ann's identity.
+    let local = machine_of("ann@example.com", "tok-1", ANN);
+    let lab = machine_of("ann@example.com", "tok-2", ANN);
+    seed_usage_cache(&local, "default", None, Some((20.0, 86400)), 30 * 60);
+    seed_usage_cache_by(
+        &lab,
+        "default",
+        ("acc-bob", "org-bob"),
+        None,
+        Some((70.0, 86400)),
+        60,
+    );
+    local.add_machine("lab", "lab-host", Some(&lab), None);
+    remote_merge(&local);
+    let cache = json(local.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(cache["seven_day"]["used_percentage"], 70.0, "{cache}");
+    assert_eq!(cache["account_uuid"], "acc-bob", "it keeps whose they are");
+    assert!(!local.exists(&export_rel("default")));
+    // Nor later, from this machine's cache, by another merge.
+    remote_merge(&local);
+    assert!(!local.exists(&export_rel("default")));
+}
+
+#[test]
+fn the_remote_merge_exports_no_point_that_records_no_account() {
+    // An older mcc's cache (here or on the other machine) names no account:
+    // in doubt, so saved but not exported.
+    let local = machine_of("ann@example.com", "tok-1", ANN);
+    let lab = machine_of("ann@example.com", "tok-2", ANN);
+    seed_usage_cache(&local, "default", None, Some((20.0, 86400)), 30 * 60);
+    seed_usage_cache(&lab, "default", None, Some((70.0, 86400)), 60);
+    local.add_machine("lab", "lab-host", Some(&lab), None);
+    remote_merge(&local);
+    let cache = json(local.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(cache["seven_day"]["used_percentage"], 70.0, "{cache}");
+    assert!(cache.get("account_uuid").is_none(), "{cache}");
+    assert!(!local.exists(&export_rel("default")));
+}
+
+#[test]
+fn the_shims_cache_names_the_account_unless_the_login_is_its_own() {
+    let sb = sandbox();
+    render(&sb, None, &status(), "022");
+    let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(cache["account_uuid"], ACCOUNT_UUID);
+    assert_eq!(cache["org_uuid"], ORG_UUID);
+    assert!(!sb.read(".mcc/state/default/usage.json").contains('@'));
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    let cache = json(sb.read(".mcc/state/work/usage.json").as_bytes());
+    assert_eq!(cache["account_uuid"], "acc-work");
+    assert_eq!(cache["org_uuid"], "org-work");
+    // `CLAUDE_CONFIG_DIR` set to ~/.claude: its login is its own.
+    render(&sb, Some(".claude"), &status(), "022");
+    let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
+    assert!(cache["seven_day"].is_object(), "{cache}");
+    for key in ["account_uuid", "org_uuid"] {
+        assert!(cache.get(key).is_none(), "{key}: {cache}");
+    }
+    // A profile whose account mcc doesn't know: no account either.
+    render(&sb, Some(".mcc/profiles/lab"), &status(), "022");
+    let cache = json(sb.read(".mcc/state/lab/usage.json").as_bytes());
+    assert!(cache.get("account_uuid").is_none(), "{cache}");
 }
 
 #[test]

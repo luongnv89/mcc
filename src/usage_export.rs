@@ -11,13 +11,15 @@
 //! `null`, as `mcc usage` drops it. API-key profiles (no rate limits) and
 //! Devin get none.
 //!
-//! The shim calls [`write`] many times a minute, so it is bounded and
+//! The shim runs many times a minute ([`session_identity`],
+//! [`write_for_session`]), so it is bounded and
 //! lock-free: the config is the one the caller already loaded; the
 //! profile's state file is parsed (for its identifiers only, the rest
 //! skipped) only when its fingerprint (inode, size, mtime, ctime, taken
 //! from the very file read, once it has been still for 2 seconds) differs
-//! from the one remembered in `state/<alias>/export-identity.json`; then one
-//! atomic write. After `mcc default` changed a profile's account, the shim
+//! from the one remembered in `state/<alias>/export-identity.json`, and
+//! read once for both its cache record and its export; then one atomic
+//! write. After `mcc default` changed a profile's account, the shim
 //! also checks when the session started ([`predates_switch`]). It never
 //! logs, and the callers ignore its errors. Whenever the identity is in
 //! doubt, no export is written: the one there stays. So a session whose
@@ -31,6 +33,14 @@
 //! wasn't switched since: a `mcc default`, `mcc login` or in-session
 //! `/login` meanwhile would otherwise pair one account's numbers with
 //! another's identity.
+//!
+//! A cache record names the account that measured it ([`MeasuredBy`]).
+//! The `--remote` merge exports another point (another machine's, or
+//! another profile's of the same account) only when that point records the
+//! same account (`account_uuid`, `org_uuid`) as the profile: its rows match
+//! accounts by what their state files say now, which an account change
+//! that left the cache in place would get wrong. A cache written by an
+//! older mcc carries no account, so it is never exported.
 //!
 //! The contract (README, `docs/mcc-usage-1.schema.json`): fields are only
 //! ever added; a change that breaks readers bumps the `schema` major.
@@ -402,19 +412,19 @@ fn exported(paths: &Paths, cfg: &Config, alias: &str) -> bool {
     }
 }
 
-/// Write `alias`'s export from the cache `record` just written for it.
-/// Only for the profiles [`exported`] accepts: nothing for a directory mcc
-/// no longer manages (a deleted profile's session still running) nor for
-/// an API-key profile (the default one included). Nothing either when its
-/// identity is in doubt ([`identity`]): a wrong identity is worse than an
-/// old file. The status-line shim passes no `lookup` and reuses the
-/// identity [`IDENTITY_FILE`] remembers; the other writers pass the
-/// [`Lookup`] they took before getting the numbers, always read the state
-/// file, and write nothing unless the account is still the one the lookup
-/// started with ([`Lookup::vouches_for`]). The folders are made 0755 and
-/// the file 0644, written atomically (a temp file,
-/// `.<alias>.json.mcc-tmp-<pid>`, renamed over it). Never logs: the
-/// status-line shim calls it.
+/// Write `alias`'s export from the cache `record` just written for it, by
+/// a writer other than the shim ([`write_for_session`]). Only for the
+/// profiles [`exported`] accepts: nothing for a directory mcc no longer
+/// manages (a deleted profile's session still running) nor for an API-key
+/// profile (the default one included). Nothing either when its identity is
+/// in doubt ([`identity`], read from the state file each time): a wrong
+/// identity is worse than an old file. Nor when the account is no longer
+/// the one the [`Lookup`] (taken before the numbers were got) recorded
+/// ([`Lookup::vouches_for`]); and for numbers measured elsewhere
+/// ([`Guard::Borrowed`]), unless the record names the very account
+/// ([`MeasuredBy`]). The folders are made 0755 and the file 0644, written
+/// atomically (a temp file, `.<alias>.json.mcc-tmp-<pid>`, renamed over
+/// it). Never logs.
 pub fn write(
     paths: &Paths,
     cfg: &Config,
@@ -422,22 +432,132 @@ pub fn write(
     record: &Value,
     source: Source,
     now: DateTime<Utc>,
-    lookup: Option<&Lookup>,
+    guard: Guard<'_>,
 ) -> Result<()> {
     if !exported(paths, cfg, alias) {
         return Ok(());
     }
-    let remember = source == Source::Statusline && lookup.is_none();
-    let Some(identity) = identity(paths, cfg, alias, remember) else {
+    let Some(identity) = identity(paths, cfg, alias, false) else {
         return Ok(());
     };
-    if lookup.is_some_and(|l| !l.vouches_for(paths, alias, &identity)) {
+    let (lookup, borrowed) = match guard {
+        Guard::Own(l) => (l, false),
+        Guard::Borrowed(l) => (l, true),
+    };
+    if !lookup.vouches_for(paths, alias, &identity) {
         return Ok(());
     }
-    let Some(export) = build(alias, &identity, record, source, now) else {
+    if borrowed && !MeasuredBy::of_record(record).is_some_and(|m| m.is_exactly(&identity)) {
+        return Ok(());
+    }
+    write_as(paths, alias, &identity, record, source, now)
+}
+
+/// What [`write`] checks before it writes.
+#[derive(Debug, Clone, Copy)]
+pub enum Guard<'a> {
+    /// The profile's own numbers, got since the lookup started (`mcc
+    /// usage --all`): its account must be unchanged since.
+    Own(&'a Lookup),
+    /// Numbers measured elsewhere, another machine's or another profile's
+    /// of the same account (the `--remote` merge): also, the record must
+    /// name the profile's account and organization ([`MeasuredBy`]), both
+    /// known. A record that names none (an older mcc's, or a session whose
+    /// login is its own) is in doubt.
+    Borrowed(&'a Lookup),
+}
+
+/// The status-line shim's identity for `alias`, read once a refresh for
+/// both its cache record ([`MeasuredBy`]) and its export
+/// ([`write_for_session`]): `None` when `alias` has no export
+/// ([`exported`]) or its identity is in doubt. The identity
+/// [`IDENTITY_FILE`] remembers is reused.
+pub fn session_identity(paths: &Paths, cfg: &Config, alias: &str) -> Option<Identity> {
+    exported(paths, cfg, alias)
+        .then(|| identity(paths, cfg, alias, true))
+        .flatten()
+}
+
+/// The shim's export of `alias`, from the cache `record` it just wrote,
+/// under the identity [`session_identity`] gave. Never logs.
+pub fn write_for_session(
+    paths: &Paths,
+    alias: &str,
+    identity: &Identity,
+    record: &Value,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    write_as(paths, alias, identity, record, Source::Statusline, now)
+}
+
+fn write_as(
+    paths: &Paths,
+    alias: &str,
+    identity: &Identity,
+    record: &Value,
+    source: Source,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let Some(export) = build(alias, identity, record, source, now) else {
         return Ok(());
     };
     save(paths, &export)
+}
+
+/// The account that measured a cache record's numbers, as the record
+/// names it (its `account_uuid` and `org_uuid` keys; never an email). The
+/// shim and `mcc usage --all` write it when they know it; it goes with
+/// the numbers wherever they are saved again (the `--remote` merge, to
+/// another profile or machine), so they are exported only under that
+/// account ([`Guard::Borrowed`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredBy {
+    pub account_uuid: String,
+    pub org_uuid: Option<String>,
+}
+
+impl MeasuredBy {
+    /// `identity`'s account, when its UUID is known.
+    pub fn of(identity: &Identity) -> Option<Self> {
+        Some(Self {
+            account_uuid: identity.account_uuid.clone()?,
+            org_uuid: identity.org_uuid.clone(),
+        })
+    }
+
+    /// What a cache record names, if anything.
+    pub fn of_record(record: &Value) -> Option<Self> {
+        let text = |key: &str| {
+            record
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        Some(Self {
+            account_uuid: text("account_uuid")?,
+            org_uuid: text("org_uuid"),
+        })
+    }
+
+    /// Put it in the cache `record`.
+    pub fn stamp(&self, record: &mut Value) {
+        if let Some(map) = record.as_object_mut() {
+            map.insert(
+                "account_uuid".into(),
+                Value::from(self.account_uuid.clone()),
+            );
+            map.insert("org_uuid".into(), Value::from(self.org_uuid.clone()));
+        }
+    }
+
+    /// Whether it is `identity`'s account in `identity`'s organization,
+    /// both known on both sides.
+    fn is_exactly(&self, identity: &Identity) -> bool {
+        identity.account_uuid.as_deref() == Some(self.account_uuid.as_str())
+            && self.org_uuid.is_some()
+            && identity.org_uuid == self.org_uuid
+    }
 }
 
 /// What a writer other than the shim knew of each profile's account before
@@ -468,6 +588,19 @@ impl Lookup {
             .map(|a| (a.to_string(), identity(paths, cfg, a, false)))
             .collect();
         Self { at, identities }
+    }
+
+    /// The account that measured `alias`'s numbers got since this lookup
+    /// started, for its cache record: its identity read now, when the
+    /// lookup vouches for it and its UUID is known.
+    pub fn measured_by(&self, paths: &Paths, cfg: &Config, alias: &str) -> Option<MeasuredBy> {
+        if !exported(paths, cfg, alias) {
+            return None;
+        }
+        let now = identity(paths, cfg, alias, false)?;
+        self.vouches_for(paths, alias, &now)
+            .then(|| MeasuredBy::of(&now))
+            .flatten()
     }
 
     /// Whether numbers got since this lookup started are `alias`'s account
@@ -1131,7 +1264,16 @@ mod tests {
         });
         let out = path(&paths, "default");
         let write_live = |l: &Lookup| {
-            write(&paths, &cfg, "default", &record, Source::Live, now, Some(l)).unwrap();
+            write(
+                &paths,
+                &cfg,
+                "default",
+                &record,
+                Source::Live,
+                now,
+                Guard::Own(l),
+            )
+            .unwrap();
         };
         let exported_account = || {
             let e: Export = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
@@ -1180,18 +1322,60 @@ mod tests {
         std::fs::write(&paths.default_json, ACC_B).unwrap();
         write_live(&lookup);
         assert!(!out.exists());
-        // The shim passes none: unchanged.
-        write(
-            &paths,
-            &cfg,
-            "default",
-            &record,
-            Source::Statusline,
-            now,
-            None,
-        )
-        .unwrap();
+        // The shim checks no lookup: unchanged.
+        let id = session_identity(&paths, &cfg, "default").unwrap();
+        write_for_session(&paths, "default", &id, &record, now).unwrap();
         assert_eq!(exported_account().as_deref(), Some("acc-bbbb"));
+    }
+
+    #[test]
+    fn a_borrowed_point_is_exported_only_under_the_account_it_records() {
+        let (_d, paths) = home(ACC_B);
+        let cfg = Config::default();
+        let now = Utc::now();
+        let out = path(&paths, "default");
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        let borrowed = |record: &Value| {
+            let g = Guard::Borrowed(&lookup);
+            write(&paths, &cfg, "default", record, Source::Remote, now, g).unwrap();
+        };
+        let mut record = json!({
+            "updated_at": iso(now),
+            "seven_day": {"used_percentage": 30, "resets_at": (now + chrono::Duration::days(2)).timestamp()},
+        });
+        // No account recorded (an older mcc's cache): in doubt.
+        borrowed(&record);
+        assert!(!out.exists());
+        // Another account's numbers, matched to this profile by mistake.
+        let a = MeasuredBy {
+            account_uuid: "acc-aaaa".into(),
+            org_uuid: Some("org-aaaa".into()),
+        };
+        a.stamp(&mut record);
+        borrowed(&record);
+        assert!(!out.exists());
+        // The same account in another organization, or one not known.
+        let mut b = MeasuredBy {
+            account_uuid: "acc-bbbb".into(),
+            org_uuid: Some("org-aaaa".into()),
+        };
+        b.stamp(&mut record);
+        borrowed(&record);
+        assert!(!out.exists());
+        b.org_uuid = None;
+        b.stamp(&mut record);
+        assert_eq!(MeasuredBy::of_record(&record), Some(b.clone()));
+        borrowed(&record);
+        assert!(!out.exists());
+        // This profile's very account: written.
+        b.org_uuid = Some("org-bbbb".into());
+        b.stamp(&mut record);
+        borrowed(&record);
+        assert!(out.exists());
+        // What a lookup vouches for is what the record names.
+        assert_eq!(lookup.measured_by(&paths, &cfg, "default"), Some(b));
+        std::fs::write(&paths.default_json, ACC_A).unwrap();
+        assert_eq!(lookup.measured_by(&paths, &cfg, "default"), None);
     }
 
     #[test]

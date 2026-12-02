@@ -116,6 +116,7 @@ mod tests {
             est_cost_usd: None,
             budget_usd: None,
             own_updated_at: None,
+            measured_by: None,
         }
     }
 

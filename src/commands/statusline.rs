@@ -88,7 +88,7 @@ pub fn render(paths: &Paths, prefix: bool) -> Result<()> {
     // session's login apart (its state in `<dir>/.claude.json`, its own
     // Keychain entry), not the `~/.claude.json` account the default
     // profile's export names, so its numbers may be another account's: no
-    // export (#152). Its cache is still written.
+    // export (#152), and its cache names no account. It is still written.
     let own_login = config_dir.as_deref().is_some_and(|d| !d.is_empty())
         && profile.as_deref() == Some(DEFAULT_PROFILE);
 
@@ -96,19 +96,30 @@ pub fn render(paths: &Paths, prefix: bool) -> Result<()> {
         && let Ok(status) = serde_json::from_slice::<Value>(&input)
     {
         let now = chrono::Utc::now();
-        if let Some(usage) = usage_record(name, &status, now) {
+        if let Some(mut usage) = usage_record(name, &status, now) {
             // A session started before `mcc default` changed this profile's
             // account may still report the old account's numbers: neither
             // cached nor exported under the new one (#152).
             let skip = crate::usage_export::predates_switch(paths, name, &status, now);
+            // The account these numbers are, read once for the record and
+            // the export (#152): the record names it, so the `--remote`
+            // merge exports them again only under that account.
+            let identity = (!skip && !own_login)
+                .then(|| crate::usage_export::session_identity(paths, &cfg, name))
+                .flatten();
+            if let Some(m) = identity
+                .as_ref()
+                .and_then(crate::usage_export::MeasuredBy::of)
+            {
+                m.stamp(&mut usage);
+            }
             // Best effort: a full disk must not blank the status line.
             if !skip
                 && write_json(&paths.profile_state_dir(name).join(USAGE_FILE), &usage).is_ok()
-                && !own_login
+                && let Some(identity) = &identity
             {
                 // The public export other apps read (#152).
-                let source = crate::usage_export::Source::Statusline;
-                let _ = crate::usage_export::write(paths, &cfg, name, &usage, source, now, None);
+                let _ = crate::usage_export::write_for_session(paths, name, identity, &usage, now);
             }
         } else if cfg.profiles.get(name).is_some_and(|p| p.is_api_key()) {
             // An API key has no rate limits: its session's cost instead (#132).
