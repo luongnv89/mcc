@@ -251,34 +251,53 @@ fn the_state_files_login_wins_and_the_record_only_fills_its_gaps() {
     assert_eq!(w["org_type"], "claude_team");
 }
 
+/// Set `rel`'s mtime to `t`.
+fn set_mtime(sb: &Sandbox, rel: &str, t: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(sb.path(rel))
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
 #[test]
-fn an_unchanged_state_file_is_not_parsed_again() {
+fn a_login_since_the_last_export_shows_whatever_the_file_times_say() {
+    // Review of #157: the shim used to keep the exported identity while
+    // the state file looked older than the export, so an in-session
+    // `/login` caught between its read and its write stuck. Now only the
+    // very file read, unchanged and settled, is not read again.
     let sb = sandbox();
+    let state = ".mcc/profiles/work/.claude.json";
+    // Let the state file settle (2 s), so the shim remembers it.
+    std::thread::sleep(Duration::from_millis(2100));
     render(&sb, Some(".mcc/profiles/work"), &status(), "022");
     assert_eq!(export(&sb, "work")["account_uuid"], "acc-work");
-    let state = sb.path(".mcc/profiles/work/.claude.json");
-    let set_mtime = |t: std::time::SystemTime| {
-        std::fs::File::options()
-            .write(true)
-            .open(&state)
-            .unwrap()
-            .set_modified(t)
-            .unwrap();
-    };
-    let now = std::time::SystemTime::now();
-    // Another account in a state file older than the export: not read,
-    // the exported identity stands.
-    sb.write(
-        ".mcc/profiles/work/.claude.json",
-        r#"{"oauthAccount":{"emailAddress":"x@example.com","accountUuid":"acc-x"}}"#,
-    );
-    set_mtime(now - Duration::from_secs(3600));
+    assert!(sb.exists(".mcc/state/work/export-identity.json"));
+    let remembered = sb.read(".mcc/state/work/export-identity.json");
+    assert!(!remembered.contains('@'), "{remembered}");
+    // Another account, same size, its mtime set back even an hour: the
+    // new account is read.
+    let mtime = std::fs::metadata(sb.path(state))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let before = sb.read(state);
+    let after = before
+        .replace("acc-work", "acc-next")
+        .replace("org-work", "org-next");
+    assert_eq!(before.len(), after.len());
+    sb.write(state, &after);
+    set_mtime(&sb, state, mtime - Duration::from_secs(3600));
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    let w = export(&sb, "work");
+    assert_eq!(w["account_uuid"], "acc-next");
+    assert_eq!(w["org_uuid"], "org-next");
+    // And changed again within the same second: read again.
+    sb.write(state, &before);
+    set_mtime(&sb, state, mtime - Duration::from_secs(3600));
     render(&sb, Some(".mcc/profiles/work"), &status(), "022");
     assert_eq!(export(&sb, "work")["account_uuid"], "acc-work");
-    // Changed since: read again.
-    set_mtime(now + Duration::from_secs(5));
-    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
-    assert_eq!(export(&sb, "work")["account_uuid"], "acc-x");
 }
 
 #[test]
@@ -482,7 +501,11 @@ fn delete_removes_the_export_and_rename_moves_it() {
     sb.mcc().args(["rename", "work", "job"]).assert().success();
     assert!(!sb.exists(&export_rel("work")));
     let job = export(&sb, "job");
-    for key in KEYS.iter().filter(|k| **k != "alias") {
+    // Built again as of the rename: only `alias` and `written_at` change.
+    for key in KEYS
+        .iter()
+        .filter(|k| !matches!(**k, "alias" | "written_at"))
+    {
         assert_eq!(job[*key], before[*key], "{key}");
     }
 
@@ -525,10 +548,38 @@ fn switching_the_default_account_drops_the_old_accounts_exports() {
         .success();
     assert!(!sb.exists(&export_rel("default")));
     assert!(!sb.exists(&export_rel("work")));
+    // Both sides' switches are recorded.
+    for side in ["default", "work"] {
+        assert!(
+            sb.exists(&format!(".mcc/state/{side}/account-switched-at")),
+            "{side}"
+        );
+    }
 
-    // The next refresh writes the new account's.
+    // A session started before the switch (this test, the shim's
+    // session) may still report the old account: nothing is written for
+    // it, neither the export nor the cache the `--remote` merge exports.
+    render(&sb, None, &status(), "022");
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert!(!sb.exists(&export_rel("default")));
+    assert!(!sb.exists(&export_rel("work")));
+    assert!(!sb.exists(".mcc/state/default/usage.json"));
+    assert!(!sb.exists(".mcc/state/work/usage.json"));
+
+    // A session started after it writes the new account's.
+    backdate_switch(&sb, "default");
     render(&sb, None, &status(), "022");
     export(&sb, "default");
+    assert!(sb.exists(".mcc/state/default/usage.json"));
+}
+
+/// Move `alias`'s recorded account switch back to 2000, before any
+/// process of this test started: its sessions then count as after it.
+fn backdate_switch(sb: &Sandbox, alias: &str) {
+    sb.write(
+        &format!(".mcc/state/{alias}/account-switched-at"),
+        "2000-01-01T00:00:00Z\n",
+    );
 }
 
 #[test]
@@ -545,6 +596,144 @@ fn signing_the_default_in_to_a_new_account_drops_its_export() {
         .assert()
         .success();
     assert!(!sb.exists(&export_rel("default")));
+    assert!(sb.exists(".mcc/state/default/account-switched-at"));
+    render(&sb, None, &status(), "022");
+    assert!(!sb.exists(&export_rel("default")), "a session from before");
+}
+
+#[test]
+fn a_session_started_after_a_switch_long_ago_still_writes() {
+    // The guard costs nothing once every session is newer than the switch.
+    let sb = sandbox();
+    backdate_switch(&sb, "default");
+    render(&sb, None, &status(), "022");
+    assert_eq!(export(&sb, "default")["account_uuid"], ACCOUNT_UUID);
+    // ...unless the status line says the session is older than it.
+    sb.write(
+        ".mcc/state/default/account-switched-at",
+        &format!("{}\n", common::rfc3339_in(-3600)),
+    );
+    std::fs::remove_file(sb.path(&export_rel("default"))).unwrap();
+    let long = status().replace(
+        r#""model""#,
+        r#""cost":{"total_duration_ms":7200000},"model""#,
+    );
+    render(&sb, None, &long, "022");
+    assert!(!sb.exists(&export_rel("default")));
+}
+
+#[test]
+fn a_delete_that_stops_early_still_removes_the_export() {
+    // Review of #157: an error before the registry step returned before
+    // the export was removed.
+    let sb = sandbox();
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert!(sb.exists(&export_rel("work")));
+    // A folder the directory removal can't empty.
+    sb.write(".mcc/profiles/work/locked/file", "x");
+    let locked = sb.path(".mcc/profiles/work/locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let out = sb
+        .mcc()
+        .args(["delete", "work", "--yes", "--keep-auth"])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!out.status.success(), "the removal was meant to fail");
+    assert!(
+        sb.read(".mcc/config.toml").contains("[profiles.work]"),
+        "stopped before the registry"
+    );
+    assert!(!sb.exists(&export_rel("work")));
+}
+
+#[test]
+fn an_orphan_export_is_removed_by_the_next_command() {
+    // A session of a deleted profile that wrote its export again after
+    // `mcc delete` removed it (it loaded the config before): the next mcc
+    // command removes it. Temp files of writers are left alone.
+    let sb = sandbox();
+    render(&sb, Some(".mcc/profiles/lab"), &status(), "022");
+    let lab = sb.read(&export_rel("lab"));
+    sb.write(&export_rel("gone"), &lab.replace(r#""lab""#, r#""gone""#));
+    sb.write(".mcc/share/usage/.gone.json.mcc-tmp-1", "{}");
+    sb.mcc().args(["list", "--no-usage"]).assert().success();
+    assert!(!sb.exists(&export_rel("gone")));
+    assert!(sb.exists(".mcc/share/usage/.gone.json.mcc-tmp-1"));
+    assert_eq!(sb.read(&export_rel("lab")), lab);
+}
+
+#[test]
+fn a_default_profile_on_an_api_key_gets_no_export() {
+    // Review of #157: ~/.claude set up with an API key, like an API-key
+    // profile, has no export, even from a status that has rate limits.
+    let sb = sandbox();
+    render(&sb, None, &status(), "022");
+    assert!(sb.exists(&export_rel("default")));
+    let mut settings = json(sb.read(".claude/settings.json").as_bytes());
+    settings["apiKeyHelper"] = json!("echo x");
+    sb.write(".claude/settings.json", &settings.to_string());
+    // The export from before goes with the next command...
+    sb.mcc().args(["list", "--no-usage"]).assert().success();
+    assert!(!sb.exists(&export_rel("default")));
+    // ...and the shim writes none.
+    render(&sb, None, &status(), "022");
+    assert!(sb.exists(".mcc/state/default/usage.json"));
+    assert!(!sb.exists(&export_rel("default")));
+    // `env.ANTHROPIC_API_KEY` too.
+    settings.as_object_mut().unwrap().remove("apiKeyHelper");
+    settings["env"] = json!({"ANTHROPIC_API_KEY": "placeholder"});
+    sb.write(".claude/settings.json", &settings.to_string());
+    render(&sb, None, &status(), "022");
+    assert!(!sb.exists(&export_rel("default")));
+}
+
+#[test]
+fn rename_writes_a_window_that_has_reset_since_as_null() {
+    // Review of #157: the export moved by `mcc rename` is built again as of
+    // the rename, with the same rule as any export.
+    let sb = sandbox();
+    let hours_ago = |h: i64| common::rfc3339_in(-h * 3600);
+    let in_days = |d: i64| common::rfc3339_in(d * 86400);
+    let old = json!({
+        "schema": "mcc-usage/1",
+        "alias": "work",
+        "account_uuid": "acc-work",
+        "org_uuid": "org-work",
+        "org_type": "claude_team",
+        "measured_at": hours_ago(3),
+        "written_at": hours_ago(3),
+        "source": "statusline",
+        "five_hour": {"used_percentage": 50.0, "resets_at": hours_ago(1)},
+        "seven_day": {"used_percentage": 40.0, "resets_at": in_days(2)},
+    });
+    sb.write(&export_rel("work"), &old.to_string());
+    sb.mcc().args(["rename", "work", "job"]).assert().success();
+    assert!(!sb.exists(&export_rel("work")));
+    let job = export(&sb, "job");
+    assert_eq!(job["five_hour"], Value::Null, "reset an hour ago");
+    assert_eq!(job["seven_day"], old["seven_day"]);
+    for key in [
+        "account_uuid",
+        "org_uuid",
+        "org_type",
+        "measured_at",
+        "source",
+    ] {
+        assert_eq!(job[key], old[key], "{key}");
+    }
+    assert_ne!(job["written_at"], old["written_at"]);
+
+    // No reset time: current for a whole window after it was measured.
+    let mut old = old;
+    old["alias"] = json!("job");
+    old["measured_at"] = json!(hours_ago(6));
+    old["five_hour"] = json!({"used_percentage": 50.0, "resets_at": null});
+    sb.write(&export_rel("job"), &old.to_string());
+    sb.mcc().args(["rename", "job", "work"]).assert().success();
+    let work = export(&sb, "work");
+    assert_eq!(work["five_hour"], Value::Null, "measured 6 hours ago");
+    assert_eq!(work["seven_day"], old["seven_day"]);
 }
 
 #[test]

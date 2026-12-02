@@ -332,6 +332,12 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         }
     }
     let _lock = lock;
+    // Exports no profile should have (#152): a profile deleted while one
+    // of its sessions still wrote, or an API-key one. Never in the shim
+    // (hot path), and only with a config that is set up.
+    if cfg.env.is_some() && !matches!(command, Command::Statusline(_)) {
+        usage_export::prune(&paths, &cfg);
+    }
 
     match command {
         Command::Init(args) => commands::init::run(&paths, &mut cfg, &args),

@@ -21,6 +21,15 @@ pub(crate) fn is_profile_dir(paths: &Paths, dir: &Path) -> bool {
             .all(|c| !matches!(c, Component::ParentDir | Component::CurDir))
 }
 
+/// Removes a file when dropped, however the function holding it returns.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fsutil::remove_any(&self.0);
+    }
+}
+
 pub fn run(paths: &Paths, cfg: &mut Config, args: &DeleteArgs) -> Result<()> {
     let alias = args.alias.as_str();
     if matches!(alias, "default" | "claude") {
@@ -100,6 +109,12 @@ pub fn run(paths: &Paths, cfg: &mut Config, args: &DeleteArgs) -> Result<()> {
             );
         }
     }
+
+    // Its usage export (#152) goes whatever happens below, even when a step
+    // fails, so other apps never keep showing a profile half deleted; the
+    // removal after the registry reports a failure. A session still
+    // running that writes it again meanwhile: the next mcc command prunes it.
+    let _export = RemoveOnDrop(crate::usage_export::path(paths, alias));
 
     // An API-key profile's key file (#132), found from its settings before
     // the directory goes: only the one mcc wrote, never a helper's target.

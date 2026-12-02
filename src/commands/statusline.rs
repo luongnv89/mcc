@@ -79,8 +79,13 @@ pub fn render(paths: &Paths, prefix: bool) -> Result<()> {
     {
         let now = chrono::Utc::now();
         if let Some(usage) = usage_record(name, &status, now) {
+            // A session started before `mcc default` changed this profile's
+            // account may still report the old account's numbers: neither
+            // cached nor exported under the new one (#152).
+            let skip = crate::usage_export::predates_switch(paths, name, &status, now);
             // Best effort: a full disk must not blank the status line.
-            if write_json(&paths.profile_state_dir(name).join(USAGE_FILE), &usage).is_ok() {
+            if !skip && write_json(&paths.profile_state_dir(name).join(USAGE_FILE), &usage).is_ok()
+            {
                 // The public export other apps read (#152).
                 let source = crate::usage_export::Source::Statusline;
                 let _ = crate::usage_export::write(paths, &cfg, name, &usage, source, now);

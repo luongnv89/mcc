@@ -227,8 +227,8 @@ pub fn run(paths: &Paths, cfg: &mut Config, args: &RenameArgs) -> Result<()> {
         ));
     }
     // Its usage export (#152) follows the name too, so other apps don't
-    // keep showing the old one.
-    if let Err(e) = crate::usage_export::rename(paths, old, new) {
+    // keep showing the old one (rebuilt as of now: a reset window is null).
+    if let Err(e) = crate::usage_export::rename(paths, old, new, chrono::Utc::now()) {
         warnings += 1;
         ui::warn(&format!(
             "could not move the usage export of \"{old}\" to \"{new}\": {e:#}"
