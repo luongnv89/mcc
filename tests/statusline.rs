@@ -639,6 +639,56 @@ fn all_profiles_installs_chains_and_restores_each_profile() {
     assert!(sb.read(".mcc/config.toml").contains("all_profiles = false"));
 }
 
+/// A profile with no statusLine of its own whose settings are synced gets
+/// the shim from `--all-profiles` (and `mcc add` after a yes) without a
+/// record of its own, so it follows the default's previous statusLine, as a
+/// profile that got the shim through `mcc sync` does: before and after a
+/// sync, and on uninstall.
+#[test]
+fn a_fresh_synced_profile_follows_the_default_status_line() {
+    let sb = sandbox();
+    with_profile(&sb, "lab", "--fresh");
+    let lab = ".mcc/profiles/lab/settings.json";
+    let err = install(&sb, &["--all-profiles"]);
+    assert!(err.contains("profile \"lab\": set statusLine"), "{err}");
+    assert!(!sb.exists(".mcc/state/lab/statusline.json"));
+    assert_eq!(
+        render(&sb, lab, Some(".mcc/profiles/lab"), STATUS),
+        "Opus 5 | ctx 12%\n"
+    );
+
+    sb.mcc()
+        .args(["sync", "lab", "--only", "settings", "--yes"])
+        .assert()
+        .success();
+    assert!(!sb.exists(".mcc/state/lab/statusline.json"));
+    assert_eq!(
+        render(&sb, lab, Some(".mcc/profiles/lab"), STATUS),
+        "Opus 5 | ctx 12%\n"
+    );
+
+    // `mcc add` after the yes: the same for a new fresh profile.
+    sb.mcc()
+        .args(["add", "lab2", "--fresh", "-y"])
+        .assert()
+        .success();
+    let lab2 = ".mcc/profiles/lab2/settings.json";
+    assert!(!sb.exists(".mcc/state/lab2/statusline.json"));
+    assert_eq!(
+        render(&sb, lab2, Some(".mcc/profiles/lab2"), STATUS),
+        "Opus 5 | ctx 12%\n"
+    );
+
+    uninstall_all(&sb);
+    for f in [lab, lab2, ".claude/settings.json"] {
+        assert_eq!(
+            status_line(&sb, f),
+            json!({"command": "~/.claude/statusline.sh"}),
+            "{f}"
+        );
+    }
+}
+
 /// With `[sync] exclude = ["settings"]`, `--all-profiles` needs no `--yes`
 /// and no terminal: asking for every profile is the consent. The profile's
 /// own statusLine is chained (here behind `--prefix`). An API-key profile

@@ -499,6 +499,29 @@ fn install_into(
     settings_path: &Path,
     cmd: &str,
 ) -> Result<Installed> {
+    install_into_with(paths, profile, settings_path, cmd, true)
+}
+
+/// Whether putting the shim into profile `alias`'s `settings_path` (for
+/// `--all-profiles` or `mcc add` after a yes) records its statusLine. Not
+/// when its settings are synced and it has no `statusLine` of its own: like
+/// a profile that got the shim through `mcc sync`, it then follows the
+/// default's previous statusLine (rewritten), in the shim and on
+/// `uninstall`, which an empty record of its own would hide.
+fn records_own(cfg: &Config, settings_path: &Path) -> bool {
+    cfg.sync.exclude.iter().any(|g| g == "settings")
+        || read_settings(settings_path).map_or(true, |s| s.contains_key("statusLine"))
+}
+
+/// [`install_into`], writing the record of what the shim replaced only when
+/// `record` is set.
+fn install_into_with(
+    paths: &Paths,
+    profile: &str,
+    settings_path: &Path,
+    cmd: &str,
+    record: bool,
+) -> Result<Installed> {
     let mut settings = read_settings(settings_path)?;
     let current = settings.get("statusLine").cloned();
     if let Some(existing) = statusline_command(&settings).filter(|c| is_shim(c)) {
@@ -513,15 +536,17 @@ fn install_into(
         return Ok(Installed::Updated(backup));
     }
     let backup = backup_settings(paths, profile, settings_path)?;
-    let record = Record {
-        settings: settings_path.to_path_buf(),
-        original: current.clone(),
-        installed_at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-    };
-    write_json(
-        &record_path(paths, profile),
-        &serde_json::to_value(&record).context("serializing the statusLine record")?,
-    )?;
+    if record {
+        let record = Record {
+            settings: settings_path.to_path_buf(),
+            original: current.clone(),
+            installed_at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        };
+        write_json(
+            &record_path(paths, profile),
+            &serde_json::to_value(&record).context("serializing the statusLine record")?,
+        )?;
+    }
     // Keep the previous statusLine's other fields (such as `padding`).
     let mut sl = match current {
         Some(Value::Object(m)) => m,
@@ -712,7 +737,7 @@ fn install_in_profiles(paths: &Paths, cfg: &Config, cmd: &str) -> usize {
     let mut warnings = 0;
     for (alias, path) in &targets {
         let who = format!("profile \"{alias}\"");
-        match install_into(paths, alias, path, cmd) {
+        match install_into_with(paths, alias, path, cmd, records_own(cfg, path)) {
             Ok(outcome) => report(paths, &who, path, &outcome),
             Err(e) => {
                 warnings += 1;
@@ -833,7 +858,8 @@ pub(crate) fn after_add(
                 return Ok(());
             }
             let cmd = shim_command_for_all(paths, bin);
-            let outcome = install_into(paths, alias, &path, &cmd)?;
+            let record = records_own(cfg, &path);
+            let outcome = install_into_with(paths, alias, &path, &cmd, record)?;
             report(paths, &format!("profile \"{alias}\""), &path, &outcome);
             ui::hint(
                 "you chose the mcc statusline in every profile ([statusline] all_profiles); undo with `mcc statusline uninstall`",
