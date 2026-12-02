@@ -63,10 +63,6 @@ impl Identity {
             org_type: a.organization_type.clone(),
         }
     }
-
-    fn complete(&self) -> bool {
-        self.account_uuid.is_some() && self.org_uuid.is_some() && self.org_type.is_some()
-    }
 }
 
 /// One window of the export.
@@ -140,12 +136,15 @@ pub fn build(
     })
 }
 
-/// The identity of profile `alias`: its `[profiles.<alias>.account]`
-/// record, completed from its state file's `oauthAccount` when that is the
-/// same login (never mixing two organizations' fields); the state file
-/// alone when there is no record. The default profile's state file is
-/// `~/.claude.json`. The state file is read only when the record lacks a
-/// field. Unknown fields are `None`.
+/// The identity of profile `alias`: the account its state file's
+/// `oauthAccount` names (what Claude Code is signed in to, so whose numbers
+/// these are), completed from its `[profiles.<alias>.account]` record when
+/// that is the same login (never mixing two organizations' fields, as
+/// [`crate::metrics::profile_account`] does); the record alone when the
+/// state file names no account. The default profile's state file is
+/// `~/.claude.json`, and it has no record. A state file that can't be read
+/// or parsed right now (Claude Code rewriting it) keeps the identity of the
+/// export already there, else the record's. Unknown fields are `None`.
 pub fn identity(paths: &Paths, cfg: &Config, alias: &str) -> Identity {
     let (recorded, state_json) = if alias == DEFAULT_PROFILE {
         (None, paths.default_json.clone())
@@ -155,24 +154,39 @@ pub fn identity(paths: &Paths, cfg: &Config, alias: &str) -> Identity {
             None => (None, paths.profile_dir(alias).join(".claude.json")),
         }
     };
-    if let Some(r) = &recorded
-        && Identity::of(r).complete()
-    {
-        return Identity::of(r);
+    let of_record = |r: Option<Account>| r.as_ref().map(Identity::of).unwrap_or_default();
+    match state_account(&state_json) {
+        StateRead::Account(s) => Identity::of(&s.or_recorded(recorded)),
+        StateRead::NoAccount => of_record(recorded),
+        StateRead::Unreadable => previous(paths, alias).unwrap_or_else(|| of_record(recorded)),
     }
-    let state = state_account(&state_json);
-    match (recorded, state) {
-        (Some(r), state) => Identity::of(&r.or_recorded(state)),
-        (None, Some(s)) => Identity::of(&s),
-        (None, None) => Identity::default(),
-    }
+}
+
+/// The identity in `alias`'s current export, if any.
+fn previous(paths: &Paths, alias: &str) -> Option<Identity> {
+    let e: Export = serde_json::from_slice(&std::fs::read(path(paths, alias)).ok()?).ok()?;
+    Some(Identity {
+        account_uuid: e.account_uuid,
+        org_uuid: e.org_uuid,
+        org_type: e.org_type,
+    })
+}
+
+/// What a state file says about its account.
+#[derive(Debug, PartialEq)]
+enum StateRead {
+    Account(Account),
+    /// No file, or no account in it (signed out).
+    NoAccount,
+    /// The file is there but can't be read or parsed.
+    Unreadable,
 }
 
 /// The account in a Claude Code state file, parsed for its identifiers
 /// alone: the rest of the file (often megabytes of project history) is
 /// skipped without being kept. The email is read only to tell whether it
 /// is the recorded login ([`Account::or_recorded`]); it is never written.
-fn state_account(state_json: &Path) -> Option<Account> {
+fn state_account(state_json: &Path) -> StateRead {
     #[derive(Deserialize)]
     struct State {
         #[serde(rename = "oauthAccount", default)]
@@ -198,8 +212,17 @@ fn state_account(state_json: &Path) -> Option<Account> {
             _ => None,
         })
     }
-    let bytes = std::fs::read(state_json).ok()?;
-    let o = serde_json::from_slice::<State>(&bytes).ok()?.oauth?;
+    let bytes = match std::fs::read(state_json) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StateRead::NoAccount,
+        Err(_) => return StateRead::Unreadable,
+    };
+    let Ok(state) = serde_json::from_slice::<State>(&bytes) else {
+        return StateRead::Unreadable;
+    };
+    let Some(o) = state.oauth else {
+        return StateRead::NoAccount;
+    };
     let a = Account {
         email: o.email_address,
         uuid: o.account_uuid,
@@ -208,11 +231,17 @@ fn state_account(state_json: &Path) -> Option<Account> {
         organization_type: o.organization_type,
         recorded_at: None,
     };
-    (a != Account::default()).then_some(a)
+    if a == Account::default() {
+        StateRead::NoAccount
+    } else {
+        StateRead::Account(a)
+    }
 }
 
 /// Write `alias`'s export from the cache `record` just written for it.
-/// Nothing for an API-key profile. The folders are made 0755 and the file
+/// Only for the default profile and registered profiles: nothing for a
+/// directory mcc no longer manages (a deleted profile's session still
+/// running) nor for an API-key profile. The folders are made 0755 and the file
 /// 0644, written atomically (a temp file, `.<alias>.json.mcc-tmp-<pid>`,
 /// renamed over it). Never logs: the status-line shim calls it.
 pub fn write(
@@ -223,7 +252,8 @@ pub fn write(
     source: Source,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    if cfg.profiles.get(alias).is_some_and(|p| p.is_api_key()) {
+    let managed = alias == DEFAULT_PROFILE || cfg.profiles.contains_key(alias);
+    if !managed || cfg.profiles.get(alias).is_some_and(|p| p.is_api_key()) {
         return Ok(());
     }
     let identity = identity(paths, cfg, alias);
@@ -405,7 +435,9 @@ mod tests {
             r#"{"projects":{"/x":{"history":[1,2,3]}},"oauthAccount":{"emailAddress":"me@x.io","accountUuid":"acc","organizationUuid":"org","organizationType":"claude_team","organizationName":"Acme","extra":{"a":1}}}"#,
         )
         .unwrap();
-        let a = state_account(&f).unwrap();
+        let StateRead::Account(a) = state_account(&f) else {
+            panic!("no account")
+        };
         assert_eq!(a.uuid.as_deref(), Some("acc"));
         assert_eq!(a.organization_uuid.as_deref(), Some("org"));
         assert_eq!(a.organization_type.as_deref(), Some("claude_team"));
@@ -416,15 +448,23 @@ mod tests {
             r#"{"oauthAccount":{"accountUuid":5,"organizationUuid":"org"}}"#,
         )
         .unwrap();
-        let a = state_account(&f).unwrap();
+        let StateRead::Account(a) = state_account(&f) else {
+            panic!("no account")
+        };
         assert_eq!(
             (a.uuid, a.organization_uuid.as_deref()),
             (None, Some("org"))
         );
         std::fs::write(&f, r#"{"oauthAccount":{}}"#).unwrap();
-        assert!(state_account(&f).is_none());
-        std::fs::write(&f, "not json").unwrap();
-        assert!(state_account(&f).is_none());
-        assert!(state_account(&d.path().join("missing")).is_none());
+        assert_eq!(state_account(&f), StateRead::NoAccount);
+        std::fs::write(&f, r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(state_account(&f), StateRead::NoAccount);
+        assert_eq!(
+            state_account(&d.path().join("missing")),
+            StateRead::NoAccount
+        );
+        // Half written: unreadable, not signed out.
+        std::fs::write(&f, r#"{"oauthAccount":{"accountUuid":"ac"#).unwrap();
+        assert_eq!(state_account(&f), StateRead::Unreadable);
     }
 }

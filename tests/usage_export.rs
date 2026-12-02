@@ -182,34 +182,85 @@ fn the_shim_writes_the_export_of_the_default_and_of_a_profile() {
     assert_eq!(sb.read(&export_rel("work")), before);
 }
 
-#[test]
-fn the_recorded_account_comes_before_the_state_file() {
-    let sb = sandbox();
-    // A record with every identifier wins over what the state file says.
+/// `work`'s `[profiles.work.account]` record with these identifiers added
+/// to what `mcc add` recorded (its email, fake@example.com).
+fn record_identity(sb: &Sandbox, uuid: &str, org_uuid: &str, org_type: &str) {
     let cfg = sb.read(".mcc/config.toml");
     let cfg = cfg.replacen(
         "[profiles.work.account]\n",
-        "[profiles.work.account]\nuuid = \"acc-recorded\"\norganization_uuid = \"org-recorded\"\norganization_type = \"claude_pro\"\n",
+        &format!(
+            "[profiles.work.account]\nuuid = \"{uuid}\"\norganization_uuid = \"{org_uuid}\"\norganization_type = \"{org_type}\"\n"
+        ),
         1,
     );
-    assert!(cfg.contains("acc-recorded"), "{cfg}");
+    assert!(cfg.contains(uuid), "{cfg}");
     sb.write(".mcc/config.toml", &cfg);
-    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
-    let w = export(&sb, "work");
-    assert_eq!(w["account_uuid"], "acc-recorded");
-    assert_eq!(w["org_uuid"], "org-recorded");
-    assert_eq!(w["org_type"], "claude_pro");
+}
 
-    // A state file of another login never fills a record's gaps.
+#[test]
+fn the_state_files_login_wins_and_the_record_only_fills_its_gaps() {
+    // Signed in to another account since `mcc add` (an in-session /login):
+    // its numbers go out under its own identity, never the record's, and
+    // no field of the record is mixed in.
     let sb = sandbox();
+    record_identity(&sb, "acc-recorded", "org-recorded", "claude_pro");
     sb.write(
         ".mcc/profiles/work/.claude.json",
         r#"{"oauthAccount":{"emailAddress":"other@example.com","accountUuid":"acc-other","organizationType":"claude_max"}}"#,
     );
     render(&sb, Some(".mcc/profiles/work"), &status(), "022");
     let w = export(&sb, "work");
-    assert_eq!(w["account_uuid"], Value::Null);
-    assert_eq!(w["org_type"], Value::Null);
+    assert_eq!(w["account_uuid"], "acc-other");
+    assert_eq!(w["org_uuid"], Value::Null);
+    assert_eq!(w["org_type"], "claude_max");
+
+    // The same login (same email): the record fills what the state file
+    // lacks, in the same organization.
+    let sb = sandbox();
+    record_identity(&sb, "acc-work", "org-work", "claude_pro");
+    sb.write(
+        ".mcc/profiles/work/.claude.json",
+        r#"{"oauthAccount":{"emailAddress":"fake@example.com","organizationUuid":"org-work"}}"#,
+    );
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    let w = export(&sb, "work");
+    assert_eq!(w["account_uuid"], "acc-work");
+    assert_eq!(w["org_uuid"], "org-work");
+    assert_eq!(w["org_type"], "claude_pro");
+
+    // No account in the state file: the record's.
+    sb.write(".mcc/profiles/work/.claude.json", r#"{"theme":"dark"}"#);
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert_eq!(export(&sb, "work")["org_type"], "claude_pro");
+
+    // A state file caught half written keeps the identity already
+    // exported, not the record's.
+    sb.write(
+        ".mcc/profiles/work/.claude.json",
+        r#"{"oauthAccount":{"emailAddress":"fake@example.com","accountUuid":"acc-now","organizationUuid":"org-now","organizationType":"claude_team"}}"#,
+    );
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert_eq!(export(&sb, "work")["account_uuid"], "acc-now");
+    sb.write(
+        ".mcc/profiles/work/.claude.json",
+        r#"{"oauthAccount":{"emailAddress":"fake@exa"#,
+    );
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    let w = export(&sb, "work");
+    assert_eq!(w["account_uuid"], "acc-now");
+    assert_eq!(w["org_type"], "claude_team");
+}
+
+#[test]
+fn a_directory_mcc_no_longer_manages_gets_no_export() {
+    // A deleted profile's session still running: its directory is under
+    // ~/.mcc/profiles but no longer registered.
+    let sb = sandbox();
+    let settings = sb.read(".mcc/profiles/work/settings.json");
+    sb.write(".mcc/profiles/ghost/settings.json", &settings);
+    render(&sb, Some(".mcc/profiles/ghost"), &status(), "022");
+    assert!(sb.exists(".mcc/state/ghost/usage.json"));
+    assert!(!sb.exists(&export_rel("ghost")));
 }
 
 #[test]
@@ -362,6 +413,33 @@ fn the_remote_merge_writes_a_remote_export_with_the_other_machines_time() {
             .args(["usage", "--json-v2", "--remote"]),
     );
     assert!(!local.exists(&export_rel("default")));
+}
+
+#[test]
+fn the_remote_merge_keeps_this_machines_own_live_lookup_live() {
+    // `--remote --all`: this machine's own lookup is the newest point; the
+    // merge saving it again must not relabel it `remote`.
+    let local = machine("ann@example.com", "tok-1");
+    let lab = machine("bob@example.com", "tok-2");
+    local.add_machine("lab", "lab-host", Some(&lab), None);
+    let (five, week) = (common::rfc3339_in(2 * 3600), common::rfc3339_in(3 * 86400));
+    let stub = UsageStub::start(move |_| {
+        (
+            200,
+            format!(
+                r#"{{"five_hour":{{"utilization":5,"resets_at":"{five}"}},"seven_day":{{"utilization":30,"resets_at":"{week}"}}}}"#
+            ),
+        )
+    });
+    stdout_of(local.mcc().env("MCC_USAGE_URL", &stub.url).args([
+        "usage",
+        "--all",
+        "--json-v2",
+        "--remote",
+    ]));
+    let d = export(&local, "default");
+    assert_eq!(d["source"], "live");
+    assert_eq!(d["seven_day"]["used_percentage"], 30.0);
 }
 
 #[test]

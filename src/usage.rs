@@ -1230,13 +1230,7 @@ pub fn save_point(paths: &Paths, cfg: &crate::config::Config, name: &str, u: &Us
                 "INFO",
                 &format!("usage {name}: newer numbers of its account saved to the cache"),
             );
-            export(
-                paths,
-                cfg,
-                name,
-                &record,
-                crate::usage_export::Source::Remote,
-            );
+            export(paths, cfg, name, &record, export_source(u));
             true
         }
         Err(e) => {
@@ -1284,6 +1278,21 @@ pub fn save_to_cache(
                 &format!("usage {}: not saved to the cache: {e:#}", t.name),
             ),
         }
+    }
+}
+
+/// Where a point [`save_point`] saves came from, for its usage export
+/// (#152): another machine's numbers keep its time beside this machine's
+/// own ([`Usage::own_updated_at`]), so they are `remote`; this machine's
+/// own live lookup is `live` (the `--remote` merge saves it again when its
+/// time is a fraction of a second later than the cache's); anything else
+/// was cached here by the status line.
+fn export_source(u: &Usage) -> crate::usage_export::Source {
+    use crate::usage_export::Source as S;
+    match (u.own_updated_at, u.source) {
+        (Some(_), _) => S::Remote,
+        (None, Some(Source::Live)) => S::Live,
+        (None, _) => S::Statusline,
     }
 }
 
