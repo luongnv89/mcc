@@ -544,7 +544,10 @@ fn switch_side(
         let step = steps.start(&format!("Sign {shown} out"));
         crate::log::write("INFO", &format!("default: {} auth logout", side.name()));
         let signed_out = side.logout(bin, paths);
-        mark_switched(paths, side.name());
+        // An error here may have changed nothing: only the sign-in stamps.
+        if signed_out.is_ok() {
+            mark_switched(paths, side.name());
+        }
         match signed_out {
             Ok(true) => step.ok(""),
             Ok(false) => {
