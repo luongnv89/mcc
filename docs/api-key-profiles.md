@@ -164,7 +164,7 @@ In `--json` and `--json-v2`, an API-key profile's object has `"auth":
 left out when unknown). Its `status` and `reason` are codes older mcc
 versions already know: `unavailable` with `no_data` from the cache, or
 `not_logged_in` with a live lookup. So another machine's older mcc
-(`mcc usage` across [machines](../README.md#multiple-machines)) still reads
+(`mcc usage --remote` across [machines](../README.md#multiple-machines)) still reads
 the row. Other profiles' objects are unchanged.
 
 ## Commands that don't apply

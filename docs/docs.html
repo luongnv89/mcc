@@ -38,7 +38,7 @@
 <main id="main">
   <div class="page-head">
     <div class="wrap">
-      <span class="eyebrow">Documentation · v0.13.0</span>
+      <span class="eyebrow">Documentation · v0.14.0</span>
       <h1>Using mcc</h1>
       <p class="lede">Install mcc, add profiles, keep them in sync and check their limits. Every command and option, with examples.</p>
     </div>
@@ -119,7 +119,7 @@
         <div class="code"><pre><span class="p">$ </span>git clone https://github.com/luongnv89/mcc &amp;&amp; cd mcc &amp;&amp; ./install.sh</pre></div>
         <p class="label">Directly with Cargo</p>
         <div class="code"><pre><span class="p">$ </span>cargo install --git https://github.com/luongnv89/mcc --locked</pre></div>
-        <p>The one-liner downloads the prebuilt binary for your platform (macOS or Linux, x86_64 or arm64) from the latest GitHub release, checks its SHA-256 checksum, and installs it into <code>~/.local/bin</code> (override with <code>MCC_INSTALL_DIR</code>); you don't need Rust. If <code>~/.local/bin</code> is not on your <code>PATH</code> (it isn't by default on macOS), the script tells you; add it with <code>export PATH="$HOME/.local/bin:$PATH"</code> in your shell profile. A checksum mismatch stops the install. <code>MCC_VERSION=v0.13.0</code> picks a release. When a release has no binary for your platform (releases up to v0.3.0 have none), or with <code>MCC_FROM_SOURCE=1</code>, or when run from a clone, the script builds with <code>cargo</code> and installs into <code>~/.cargo/bin</code> (override with <code>CARGO_INSTALL_ROOT</code>). Check it worked:</p>
+        <p>The one-liner downloads the prebuilt binary for your platform (macOS or Linux, x86_64 or arm64) from the latest GitHub release, checks its SHA-256 checksum, and installs it into <code>~/.local/bin</code> (override with <code>MCC_INSTALL_DIR</code>); you don't need Rust. If <code>~/.local/bin</code> is not on your <code>PATH</code> (it isn't by default on macOS), the script tells you; add it with <code>export PATH="$HOME/.local/bin:$PATH"</code> in your shell profile. A checksum mismatch stops the install. <code>MCC_VERSION=v0.14.0</code> picks a release. When a release has no binary for your platform (releases up to v0.3.0 have none), or with <code>MCC_FROM_SOURCE=1</code>, or when run from a clone, the script builds with <code>cargo</code> and installs into <code>~/.cargo/bin</code> (override with <code>CARGO_INSTALL_ROOT</code>). Check it worked:</p>
         <div class="code"><pre><span class="p">$ </span>mcc --version</pre></div>
       </section>
 
@@ -165,7 +165,7 @@
             <tr><td><a href="#cmd-list"><code>mcc list</code></a> (<code>ls</code>)</td><td>Show every profile with metrics and usage</td><td><code>--json</code>, <code>--json-v2</code>, <code>-l</code>, <code>--no-usage</code></td></tr>
             <tr><td><a href="#cmd-usage"><code>mcc usage [PROFILE]</code></a></td><td>Show 5-hour and weekly usage in a table; <code>--all</code> looks every account up live for one run, with a risk notice, and lets Claude Code refresh an expired token first in a one-turn session</td><td><code>--all</code>, <code>--only PROFILES</code>, <code>--remote</code>, <code>--json</code>, <code>--json-v2</code>, <code>--show-email</code>, <code>--hide-email</code>, <code>--sort ORDER</code></td></tr>
             <tr><td><a href="#cmd-login"><code>mcc login PROFILE</code></a> (<code>renew</code>)</td><td>Renew a profile's sign-in in place before its login runs out, and check that it worked</td><td><code>--refresh-only</code></td></tr>
-            <tr><td><a href="#cmd-sync"><code>mcc sync [ALIAS]</code></a></td><td>Copy the default's setup into a profile</td><td><code>--all</code>, <code>--dry-run</code>, <code>--prune</code>, <code>--force</code>, <code>--only</code>, <code>-y</code></td></tr>
+            <tr><td><a href="#cmd-sync"><code>mcc sync [ALIAS]</code></a></td><td>Copy the default's setup into a profile, or sync two profiles with each other</td><td><code>--all</code>, <code>--with PEER</code>, <code>--dry-run</code>, <code>--prune</code>, <code>--force</code>, <code>--only</code>, <code>-y</code></td></tr>
             <tr><td><a href="#cmd-diff"><code>mcc diff ALIAS</code></a></td><td>Show how a profile differs from the default's setup</td><td><code>--only</code></td></tr>
             <tr><td><a href="#cmd-rename"><code>mcc rename ALIAS NEW</code></a> (<code>mv</code>)</td><td>Rename a profile and its command</td><td></td></tr>
             <tr><td><a href="#cmd-default"><code>mcc default [PROFILE]</code></a></td><td>Show the account of the default profile (<code>~/.claude</code>), trade accounts with PROFILE, or sign <code>~/.claude</code> in to another account; never moves a credential</td><td><code>--new</code>, <code>--email</code>, <code>--sso</code>, <code>--keep-as</code>, <code>--label</code>, <code>--keep-projects</code>, <code>-y</code></td></tr>
@@ -331,13 +331,14 @@ mcc = "/home/me/.cargo/bin/mcc"     <span class="cm"># optional: mcc's full path
 <span class="p">$ </span>mcc renew default               <span class="cm"># the same for ~/.claude</span></pre></div>
 
         <h3 id="cmd-sync"><code>mcc sync</code> <a class="anchor" href="#cmd-sync" aria-label="Link to mcc sync">#</a></h3>
-        <p class="synopsis">mcc sync (ALIAS | --all) [--dry-run] [--prune] [--force] [--only ITEMS] [-y]</p>
+        <p class="synopsis">mcc sync (ALIAS [--with PEER] | --all) [--dry-run] [--prune] [--force] [--only ITEMS] [-y]</p>
         <p>Copies the default profile's setup into a profile. It plans the changes, copies every file or folder it is about to overwrite or remove (such as <code>CLAUDE.md</code>, skills, agents, <code>settings.json</code> and <code>.claude.json</code>) to <code>&lt;profile&gt;/.mcc-backup/&lt;timestamp&gt;/</code>, then applies them with progress. It is three-way: changes made only in the default are copied, edits made only in the profile are kept (local edits), and paths changed in both are conflicts, kept unless <code>--force</code>; see <a href="#three-way">Three-way sync</a>.</p>
         <div class="table-wrap"><table>
           <thead><tr><th>Option</th><th>Effect</th></tr></thead>
           <tbody>
             <tr><td><code>ALIAS</code></td><td>Profile to update (required unless <code>--all</code>)</td></tr>
             <tr><td><code>--all</code></td><td>Sync every mcc profile</td></tr>
+            <tr><td><code>--with PEER</code></td><td>Sync ALIAS and PEER with each other, both ways, without the default (see <a href="#pair-sync">Two profiles with each other</a>). Neither can be the default; can't be combined with <code>--all</code>, <code>--prune</code> or <code>--force</code></td></tr>
             <tr><td><code>--dry-run</code></td><td>Show what would change without writing anything</td></tr>
             <tr><td><code>--prune</code></td><td>Also remove items that exist in the profile but not in the default (asks for confirmation)</td></tr>
             <tr><td><code>--force</code></td><td>Also overwrite conflicts: paths changed in the default and edited in the profile (backed up first)</td></tr>
@@ -348,7 +349,8 @@ mcc = "/home/me/.cargo/bin/mcc"     <span class="cm"># optional: mcc's full path
         <div class="code"><pre><span class="p">$ </span>mcc sync work --dry-run               <span class="cm"># preview what would change</span>
 <span class="p">$ </span>mcc sync work --only skills,agents    <span class="cm"># only some items</span>
 <span class="p">$ </span>mcc sync --all --prune --yes          <span class="cm"># make every profile mirror the default exactly</span>
-<span class="p">$ </span>mcc sync work --force                 <span class="cm"># also overwrite conflicts</span></pre></div>
+<span class="p">$ </span>mcc sync work --force                 <span class="cm"># also overwrite conflicts</span>
+<span class="p">$ </span>mcc sync work --with lab --dry-run    <span class="cm"># preview syncing two profiles with each other</span></pre></div>
 
         <h3 id="cmd-diff"><code>mcc diff</code> <a class="anchor" href="#cmd-diff" aria-label="Link to mcc diff">#</a></h3>
         <p class="synopsis">mcc diff ALIAS [--only ITEMS]</p>

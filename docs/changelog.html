@@ -52,7 +52,31 @@
           <h2>Unreleased</h2>
           <span class="pill pill-muted">main</span>
         </div>
-        <p style="margin:0">Nothing yet beyond 0.13.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+        <p style="margin:0">Nothing yet beyond 0.14.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+      </article>
+
+      <article class="release" id="v0.14.0">
+        <div class="release-head">
+          <h2>0.14.0</h2>
+          <span class="pill pill-muted">2026-12-02</span>
+        </div>
+        <p>mcc can now keep two of your profiles in step with each other, without going through the default. <code>mcc usage</code> is faster: it shows this machine's accounts and reads your other machines only when you add <code>--remote</code>. On macOS, the login warning now follows the Keychain login Claude Code really uses. <a href="https://github.com/luongnv89/mcc/releases/tag/v0.14.0">Release v0.14.0</a>.</p>
+
+        <h3>Added</h3>
+        <ul>
+          <li>Two profiles with each other. <code>mcc sync work --with lab</code> syncs two profiles on this machine both ways: what changed in one since their last pair sync is copied to the other, and what changed in both is a conflict, kept in both. Only those two profiles are written, never the default or any other profile, and what is overwritten is backed up first. Account-bound settings and each profile's overlay stay its own, a password or token is copied only once you agree, and nothing only one profile has is removed. <code>--dry-run</code> shows what would change. See <a href="docs.html#pair-sync">Two profiles with each other</a>.</li>
+        </ul>
+
+        <h3>Changed</h3>
+        <ul>
+          <li><code>mcc usage</code> no longer reads your other machines over SSH every time, which slowed it down: it shows this machine's accounts alone unless you add <code>--remote</code>. <code>mcc usage --remote</code> (with <code>--json-v2</code> or <code>--all</code> too) reads them as before. If you or a tool, such as a status line or panel plugin, relies on other machines in <code>mcc usage</code> or on the <code>machines</code> key of <code>mcc usage --json-v2</code>, add <code>--remote</code> to that command. See <a href="docs.html#machines">Other machines</a>.</li>
+        </ul>
+
+        <h3>Fixed</h3>
+        <ul>
+          <li>On macOS, the login warning of <code>mcc usage</code> and of status lines now follows the Keychain login Claude Code really uses, so it no longer warns too early when an old login file is left behind, and a Keychain-only login gets its warning once a live lookup has seen it.</li>
+          <li>A profile whose login failed on this machine keeps saying so, with <code>mcc login</code> as the fix, even when its row shows newer numbers from another machine.</li>
+        </ul>
       </article>
 
       <article class="release" id="v0.13.0">

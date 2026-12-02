@@ -4,17 +4,22 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-02
+
+mcc can now sync two profiles with each other: `mcc sync ALIAS --with PEER` copies what changed in one since their last pair sync to the other, both ways, keeps changes made in both as conflicts, and never touches the default or any other profile. `mcc usage` got faster by reading only this machine's accounts unless you pass `--remote`, so anything that reads the `machines` key of `mcc usage --json-v2` (the Herdr plugin, for one) now needs `--remote`. On macOS, the login warning of `mcc usage` and of status lines now follows the Keychain login Claude Code really uses, and a profile whose login failed here keeps saying so even when its row shows another machine's numbers.
+
 ### Added
 
 - `mcc sync ALIAS --with PEER` syncs two profiles on this machine with each other, both ways, without the default. A path, MCP server or `settings.json` key changed in one of them since their last pair sync is copied to the other (its paths rewritten to that profile's dir); one changed in both, or on their first pair sync different in the two, is a conflict kept in both. Each profile keeps its record of the pair in its `.mcc-sync.json` (`pairs`), apart from what the default wrote. The output has one section per profile listing what it gets and its conflicts, and `--dry-run` writes nothing. Only the two profiles are written: never the default, another profile or `config.toml`. Account-bound keys and each profile's overlay keys stay its own, a shared secret is copied only once you agree at a terminal, items linked to the default and shared plugins are left alone, nothing only one profile has is removed (a file or symlink standing where the other has a folder is replaced once you confirm), and what is overwritten is backed up first; if either profile fails to be written, both are rolled back. The default can't be either profile, and `--all`, `--force` and `--prune` are refused. Both profiles must be on this machine for now. ([#141](https://github.com/luongnv89/mcc/issues/141))
 
 ### Changed
 
-- `mcc usage` no longer reads the machines under `[machines]` over SSH by default, which slowed every run down: it shows this machine's accounts alone unless you pass `--remote`. `mcc usage --remote` (table or `--json-v2`, with `--all` too) reads them as before; it can't be combined with `PROFILE`, `--json` or `--only`, and fails with a hint when no machine is set up.
+- `mcc usage` no longer reads the machines under `[machines]` over SSH by default, which slowed every run down: it shows this machine's accounts alone unless you pass `--remote`. `mcc usage --remote` (table or `--json-v2`, with `--all` too) reads them as before; it can't be combined with `PROFILE`, `--json` or `--only`, and fails with a hint when no machine is set up. ([#146](https://github.com/luongnv89/mcc/issues/146))
 
 ### Fixed
 
 - The login warning of `mcc usage` (and `--json-v2`'s `login_warning` and `login_expires_at`, which panels read) follows the login Claude Code really uses on macOS, also without `--all`: each live lookup's read of a profile's Keychain item, and a `mcc login` that worked, saves the item's own deadline to `~/.mcc/state/<profile>/login.json`, and plain `mcc usage` weighs it against `.credentials.json`, the later winning, without running `security`. An old `.credentials.json` Claude Code no longer updates no longer warns when the Keychain's login is newer, and a Keychain-only login gets its deadline and warning once a live lookup has saved it. A profile whose `mcc usage --all` here fails for want of a login (`not_logged_in`, `token_expired` once Claude Code couldn't refresh it, `unauthorized`) keeps saying so when its row shows another machine's newer numbers, or numbers cached earlier: `--json` and `--json-v2` add `local_reason` to its row, and the table warns that its last lookup on this machine failed, with `mcc login`. A later `mcc usage --all` that works, a `mcc login`, or numbers the status line caches here after the failure clear it, and `mcc default` forgets it with the account. ([#148](https://github.com/luongnv89/mcc/issues/148))
+
 
 ## [0.13.0] - 2026-11-25
 
@@ -255,7 +260,8 @@ The first version of mcc.
 - Access tokens are kept in memory only, sent only to the usage endpoint for their own profile, and never printed, logged or written to disk. Expired tokens are never sent. ([#15](https://github.com/luongnv89/mcc/pull/15))
 - GitHub private vulnerability reporting is enabled, and `contact@luongnv.com` is listed as the security contact. ([#21](https://github.com/luongnv89/mcc/pull/21))
 
-[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/luongnv89/mcc/releases/tag/v0.14.0
 [0.13.0]: https://github.com/luongnv89/mcc/releases/tag/v0.13.0
 [0.12.0]: https://github.com/luongnv89/mcc/releases/tag/v0.12.0
 [0.11.0]: https://github.com/luongnv89/mcc/releases/tag/v0.11.0

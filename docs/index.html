@@ -23,7 +23,7 @@
     "description": "Manage multiple Claude Code profiles (accounts) from one CLI.",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux",
-    "softwareVersion": "0.13.0",
+    "softwareVersion": "0.14.0",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "codeRepository": "https://github.com/luongnv89/mcc",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -56,7 +56,7 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div>
-        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.13.0"><span class="pill-tag">v0.13.0</span> What's new: tasks on your other machines<span aria-hidden="true">→</span></a></p>
+        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.14.0"><span class="pill-tag">v0.14.0</span> What's new: sync two profiles with each other<span aria-hidden="true">→</span></a></p>
         <span class="eyebrow">Open-source CLI · macOS &amp; Linux</span>
         <h1>Run every Claude Code account <span class="hl">side by side.</span></h1>
         <p class="lede">Claude Code keeps one login in <code>~/.claude</code>. mcc gives each account its own command and a copy of your setup: <code>work</code> for one, <code>claude</code> for the other.</p>
@@ -78,7 +78,7 @@
 
       <!-- Example setup: the same accounts and numbers as the replays below. -->
       <figure class="board" aria-label="Example setup: each command starts its own account">
-        <figcaption class="board-cap"><strong>Example setup</strong><span>one table for all of it: <code>mcc usage</code></span></figcaption>
+        <figcaption class="board-cap"><strong>Example setup</strong><span>one table for all of it: <code>mcc usage --remote</code></span></figcaption>
         <ol class="board-rows">
           <li class="board-row">
             <code class="board-cmd">claude</code>
@@ -374,7 +374,7 @@ Login successful.
           <div class="sim-cap">
             <div>
               <h3>Your other machines, over SSH</h3>
-              <p>List a machine once in <code>~/.mcc/config.toml</code>. <code>mcc usage</code> then reads its accounts over SSH with your own keys, one table per machine. The same machine can take tasks: <code>mcc remote work lab "list failed systemd units"</code> has <code>work</code> run commands there over SSH, with no Claude Code or mcc on it.</p>
+              <p>List a machine once in <code>~/.mcc/config.toml</code>. <code>mcc usage --remote</code> then reads its accounts over SSH with your own keys, one table per machine. The same machine can take tasks: <code>mcc remote work lab "list failed systemd units"</code> has <code>work</code> run commands there over SSH, with no Claude Code or mcc on it.</p>
               <div class="code sim-snippet"><pre>[machines.lab]
 host = "me@lab-box"</pre></div>
             </div>
@@ -384,10 +384,10 @@ host = "me@lab-box"</pre></div>
               <li><a href="docs.html#cmd-remote">mcc remote</a></li>
             </ul>
           </div>
-          <figure class="term" aria-label="Terminal: mcc usage with one table for this machine and one for a machine named lab">
+          <figure class="term" aria-label="Terminal: mcc usage --remote with one table for this machine and one for a machine named lab">
             <div class="term-bar" aria-hidden="true"><i></i><i></i><i></i><span>~ — zsh</span></div>
             <div class="sim-screen">
-<pre><span class="p">$ </span><span class="c">mcc usage</span>
+<pre><span class="p">$ </span><span class="c">mcc usage --remote</span>
 <span class="d">── </span><span class="w">local</span><span class="d"> · updated 3m ago ─────────────────────────────────────────────────────────────────────────</span>
 <span class="w"># PROFILE    ALSO ON  LAST ACTIVE  LOGIN ENDS  5-HOUR      RESETS IN  WEEKLY     RESETS IN  UPDATED</span>
 1 work       —        48m ago      1d 3h       <span class="g">█</span><span class="d">░░░░</span> 12%   4h 8m      <span class="g">██</span><span class="d">░░░</span> 30%  5d 1h      50m ago
@@ -444,12 +444,13 @@ Here: `work` — the default for ~/code/app
           <div class="sim-cap">
             <div>
               <h3>Sync when your main setup changes</h3>
-              <p><code>mcc sync work</code> pulls new skills, settings and MCP servers from your default profile and keeps the changes you made in the profile.</p>
+              <p><code>mcc sync work</code> pulls new skills, settings and MCP servers from your default profile and keeps the changes you made in the profile. <code>mcc sync work --with lab</code> syncs two profiles with each other, both ways.</p>
             </div>
             <ul class="sim-facts">
               <li>Every overwritten file is backed up first</li>
               <li>Auto sync is on by default</li>
               <li><a href="docs.html#clone-sync">Clone and sync</a></li>
+              <li><a href="docs.html#pair-sync">Two profiles with each other</a></li>
             </ul>
           </div>
           <figure class="term" aria-label="Terminal: previewing a sync, then applying it">
@@ -640,7 +641,7 @@ Here: `work` — the default for ~/code/app
         </details>
         <details>
           <summary>What does mcc send over the network?</summary>
-          <div><p>By default, nothing: <code>mcc list</code>, <code>mcc usage</code> and <code>mcc run</code> read the usage <code>mcc statusline</code> cached on your machine. The live lookup is opt-in (<code>mcc usage --all</code>, with a risk notice each time), and machines you list are read over SSH with your own keys. <code>mcc remote</code> runs the commands Claude writes on a machine you name, over SSH, and sends no login or token to it. A login token is never printed, logged or written to disk. Details are on the <a href="privacy.html">privacy page</a>.</p></div>
+          <div><p>By default, nothing: <code>mcc list</code>, <code>mcc usage</code> and <code>mcc run</code> read the usage <code>mcc statusline</code> cached on your machine. The live lookup is opt-in (<code>mcc usage --all</code>, with a risk notice each time), and machines you list are read over SSH with your own keys, only with <code>mcc usage --remote</code>. <code>mcc remote</code> runs the commands Claude writes on a machine you name, over SSH, and sends no login or token to it. A login token is never printed, logged or written to disk. Details are on the <a href="privacy.html">privacy page</a>.</p></div>
         </details>
         <details>
           <summary>Is the usage data official?</summary>
