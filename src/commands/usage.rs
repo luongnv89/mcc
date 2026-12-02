@@ -161,6 +161,13 @@ struct Entry {
     /// of the JSON for every other row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auth: Option<AuthKind>,
+    /// This machine's last live lookup of the profile failed for want of
+    /// a login (`not_logged_in`, `token_expired`, `unauthorized`), though
+    /// its row may show numbers cached earlier or from another machine
+    /// (#148). Left out of the JSON otherwise; another machine's rows keep
+    /// what that machine sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_reason: Option<Reason>,
     #[serde(skip)]
     config_dir: PathBuf,
     /// An API-key profile's monthly budget, for its usage.
@@ -211,6 +218,7 @@ impl Entry {
             is_global_default: false,
             provider: Provider::Claude,
             auth: None,
+            local_reason: None,
             config_dir: dir.to_path_buf(),
             budget_usd: None,
         }
@@ -244,6 +252,7 @@ impl Entry {
             also_on: None,
             own_updated_at: None,
             auth: None,
+            local_reason: None,
             config_dir: PathBuf::new(),
             budget_usd: None,
         }
@@ -374,8 +383,6 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
     let (mut api_entries, mut entries): (Vec<Entry>, Vec<Entry>) =
         entries.into_iter().partition(|e| e.auth.is_some());
 
-    // Login expiry: the credentials file's login deadline alone (no token,
-    // no access-token expiry, no network); the Keychain only where the live lookup may read it anyway.
     let now = Utc::now();
     let window_days = cfg.usage.login_warn_days();
     // Ctrl+C while Claude Code refreshed a token: the table is still shown,
@@ -386,10 +393,6 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
     // looks an account up live by accident.
     let live = args.all || (cfg.usage.live && !protocol);
     let allow_keychain = live && !usage::disabled_by_env();
-    for e in &mut entries {
-        let times = usage::login_times(&e.config_dir, e.is_default, allow_keychain);
-        e.set_login(times.deadline, now, window_days);
-    }
 
     let mut machines: Option<Vec<MachineView>> = None;
     // This machine's own last update, from its own numbers (#130): taken
@@ -427,14 +430,37 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
             // So the machine reading this one can tell which numbers are newer.
             usage::stamp_live(&mut found, Utc::now());
         }
+        if live {
+            usage::record_live_outcomes(paths, &targets, &found, Utc::now());
+        }
         for (e, u) in entries.iter_mut().zip(found) {
             e.usage = u;
         }
+        mark_local_failures(paths, &mut entries);
     }
     if !usage::disabled_by_env() {
         for e in &mut api_entries {
             e.usage = usage::api_key_usage(paths, &e.target(), live);
         }
+    }
+    // Login expiry: the credentials file's login deadline alone (no token,
+    // no access-token expiry, no network), with the Keychain only where the
+    // live lookup may read it anyway; read after the lookups, so a token
+    // they had Claude Code refresh is seen as it is now. What the Keychain
+    // said is saved for the cached read, which uses it instead (#148).
+    for e in &mut entries {
+        let times = usage::login_times(paths, &e.name, &e.config_dir, e.is_default, allow_keychain);
+        if allow_keychain {
+            usage::save_keychain_read(
+                paths,
+                &e.name,
+                &e.config_dir,
+                e.is_default,
+                times.keychain,
+                Utc::now(),
+            );
+        }
+        e.set_login(times.deadline, now, window_days);
     }
     // The row order (#126): --sort for this run, else [usage] sort, else
     // weekly usage least to most. The API-key and Devin blocks below are
@@ -619,13 +645,13 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
             ui::warn(&line);
         }
         // On macOS a login may live only in the Keychain, which plain
-        // `mcc usage` leaves alone.
+        // `mcc usage` leaves alone: it knows what the last read saved.
         let unsure = entries
             .iter()
             .any(|e| e.login_warning || e.login_expires_at.is_none());
         if cfg!(target_os = "macos") && !allow_keychain && unsure && !usage::disabled_by_env() {
             ui::hint(
-                "mcc read login expiry from each profile's .credentials.json only; `mcc usage --all` also checks the macOS Keychain, where Claude Code may keep a newer login",
+                "mcc read login expiry from each profile's .credentials.json and the macOS Keychain deadline that `mcc usage --all` or `mcc login` last saved; `mcc usage --all` checks the Keychain again, where Claude Code may keep a newer login",
             );
         }
     }
@@ -814,6 +840,8 @@ fn lookup_with_machines(
             interrupted = crate::refresh::refresh_expired(paths, cfg, &live_targets, &mut found);
             usage::save_to_cache(paths, &live_targets, &found);
             usage::stamp_live(&mut found, Utc::now());
+            // After the stamp: numbers this run saves later are never newer.
+            usage::record_live_outcomes(paths, &live_targets, &found, Utc::now());
             for (&i, u) in live.iter().zip(found) {
                 entries[i].usage = u;
             }
@@ -843,11 +871,13 @@ fn lookup_with_machines(
         let mut found = usage::lookup(paths, &targets, cfg.usage.live);
         if cfg.usage.live {
             usage::stamp_live(&mut found, Utc::now());
+            usage::record_live_outcomes(paths, &targets, &found, Utc::now());
         }
         for (e, u) in entries.iter_mut().zip(found) {
             e.usage = u;
         }
     }
+    mark_local_failures(paths, entries);
     // Each machine's own last update: never numbers it got from another
     // machine (its cache keeps its own time beside them), nor those the
     // merge below puts in its rows.
@@ -864,6 +894,17 @@ fn lookup_with_machines(
         .max();
     merge_accounts(paths, entries, &mut views);
     (views, local_updated, interrupted)
+}
+
+/// Each row read from the cache gets this machine's own login failure
+/// (#148), unless something since says the login works here.
+fn mark_local_failures(paths: &Paths, entries: &mut [Entry]) {
+    for e in entries
+        .iter_mut()
+        .filter(|e| e.usage.source == Some(usage::Source::Cache))
+    {
+        e.local_reason = usage::local_failure(paths, &e.name);
+    }
 }
 
 /// Every row of an account, on any machine, gets the account's newest
@@ -925,6 +966,11 @@ fn merge_accounts(paths: &Paths, entries: &mut [Entry], views: &mut [MachineView
                 .cloned()
                 .collect(),
         );
+        // This machine's login failure stays visible beside numbers it
+        // borrows (#148); another machine's rows keep what it sent.
+        if machine == LOCAL_MACHINE && e.usage.reason.is_some_and(Reason::is_login) {
+            e.local_reason = e.usage.reason;
+        }
         if let Some(b) = best.get(id) {
             let own = machines::time_of(&e.usage);
             let newer = machines::time_of(b);
@@ -1057,8 +1103,21 @@ fn by_key<T>(a: Option<T>, b: Option<T>, cmp: impl FnOnce(&T, &T) -> Ordering) -
 }
 
 /// One warning per profile whose login runs out within `window_days` (or
-/// has run out), naming it and how to renew it; none for the others.
+/// has run out), naming it and how to renew it; none for the others. Then
+/// one per profile signed out on this machine though its row shows
+/// numbers (#148).
 fn login_warnings(entries: &[Entry], now: DateTime<Utc>, window_days: u32) -> Vec<String> {
+    let signed_out = entries.iter().filter_map(|e| {
+        let why = match e.local_reason? {
+            Reason::TokenExpired => "its token expired",
+            Reason::Unauthorized => "the usage API refused its login",
+            _ => "not logged in",
+        };
+        let name = &e.name;
+        Some(format!(
+            "'{name}' is signed out on this machine ({why}) — run `mcc login {name}` to sign in again"
+        ))
+    });
     entries
         .iter()
         .filter_map(|e| {
@@ -1075,6 +1134,7 @@ fn login_warnings(entries: &[Entry], now: DateTime<Utc>, window_days: u32) -> Ve
                 )
             })
         })
+        .chain(signed_out)
         .collect()
 }
 
@@ -1377,6 +1437,7 @@ mod tests {
             also_on: None,
             own_updated_at: None,
             auth: None,
+            local_reason: None,
             config_dir: PathBuf::new(),
             budget_usd: None,
         }

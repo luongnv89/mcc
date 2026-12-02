@@ -138,15 +138,17 @@ fn sign_in(
 
     let account_after = metrics::account_info(&t.state_json);
     check_account(cfg, t, account_before.as_ref(), account_after.as_ref())?;
-    let after = usage::read_login_times(&t.config_dir, t.is_default, AccessExpiry::Skip).deadline;
+    let after = usage::read_login_times(&t.config_dir, t.is_default, AccessExpiry::Skip);
     judge(
         name,
         Mode::SignIn,
         before,
-        after,
+        after.deadline,
         Utc::now(),
         cfg.usage.login_warn_days(),
-    )
+    )?;
+    remember(paths, t, after);
+    Ok(())
 }
 
 /// `--refresh-only`: let Claude Code refresh the access token itself.
@@ -221,15 +223,32 @@ fn refresh_only(
         .hint(format!("run `mcc login {name}` to sign in again"))
         .into());
     }
-    let after = usage::read_login_times(&t.config_dir, t.is_default, AccessExpiry::Skip).deadline;
+    let after = usage::read_login_times(&t.config_dir, t.is_default, AccessExpiry::Skip);
     judge(
         name,
         Mode::RefreshOnly,
         before,
-        after,
+        after.deadline,
         Utc::now(),
         cfg.usage.login_warn_days(),
-    )
+    )?;
+    remember(paths, t, after);
+    Ok(())
+}
+
+/// After a renewal that worked (#148): what the Keychain says now is saved
+/// for plain `mcc usage`, and the profile is no longer signed out here.
+fn remember(paths: &Paths, t: &Target, after: usage::LoginTimes) {
+    let name = &t.profile.name;
+    usage::save_keychain_read(
+        paths,
+        name,
+        &t.config_dir,
+        t.is_default,
+        after.keychain,
+        Utc::now(),
+    );
+    usage::clear_local_failure(paths, name);
 }
 
 /// Ctrl+C reached the child (whether it died of it or handled it): stop
