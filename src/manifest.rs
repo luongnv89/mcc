@@ -122,6 +122,17 @@ pub fn load_record(profile_dir: &Path) -> Loaded {
     }
 }
 
+/// Carry into `m` the pair-sync records of the file at `profile_dir`
+/// ([`Manifest::pairs`]). A record built on [`load`] has none when the
+/// file holds only them: saving it as it is would drop them, and the next
+/// `mcc sync ALIAS --with PEER` would start over, every one-sided change a
+/// conflict. A sync from the default keeps them as they are.
+pub fn keep_pairs(m: &mut Manifest, profile_dir: &Path) {
+    if let Loaded::Found(on_disk) = load_record(profile_dir) {
+        m.pairs = on_disk.pairs;
+    }
+}
+
 impl Manifest {
     /// Holds pair-sync records and nothing from the default.
     fn only_pairs(&self) -> bool {

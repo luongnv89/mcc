@@ -3950,3 +3950,27 @@ fn sync_with_never_lets_one_side_win_when_both_would_write() {
     assert_eq!(sb.read(".mcc/profiles/a/CLAUDE.md"), "# a's\n");
     assert_eq!(sb.read(".mcc/profiles/b/CLAUDE.md"), "# b's\n");
 }
+
+/// A sync from the default keeps the pair records, whether the profile had
+/// a record of the default or only the pair records: the next `--with`
+/// copies a change made on one side, not a conflict.
+#[test]
+fn sync_from_the_default_keeps_the_pair_records() {
+    let sb = pair_sandbox();
+    pair_sync(&sb, &[]);
+    // "a" with only its pair records: never synced from the default.
+    let rel = ".mcc/profiles/a/.mcc-sync.json";
+    let m = json(sb.read(rel).as_bytes());
+    let only_pairs = serde_json::json!({"version": m["version"], "pairs": m["pairs"]});
+    sb.write(rel, &only_pairs.to_string());
+    for (round, (side, peer)) in [("b", "a"), ("a", "b")].into_iter().enumerate() {
+        sb.mcc().args(["sync", "a", "--yes"]).assert().success();
+        let m = json(sb.read(rel).as_bytes());
+        assert!(m["pairs"]["b"].is_object(), "round {round}: {m}");
+        let text = format!("# {side}'s rules, round {round}\n");
+        sb.write(&format!(".mcc/profiles/{side}/CLAUDE.md"), &text);
+        let out = pair_sync(&sb, &[]);
+        assert!(!out.contains("conflict"), "round {round}: {out}");
+        assert_eq!(sb.read(&format!(".mcc/profiles/{peer}/CLAUDE.md")), text);
+    }
+}

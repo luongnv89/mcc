@@ -913,6 +913,7 @@ fn sync_one(
     }
     let mut next = plan.manifest(previous.as_ref());
     next.declined_secrets.extend(consent.declined.clone());
+    manifest::keep_pairs(&mut next, &dir);
 
     if plan.actionable() == 0 {
         // Nothing to copy, but record what the profile matches, so the next

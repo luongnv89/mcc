@@ -969,6 +969,7 @@ fn clone_setup(
     // from edits made in the profile.
     let mut record = plan.manifest(None);
     record.declined_secrets.extend(consent.declined);
+    crate::manifest::keep_pairs(&mut record, profile_dir);
     record.save(profile_dir)?;
     super::link::link_new_profile(paths, profile_dir, link)?;
     let groups: Vec<String> = plan
