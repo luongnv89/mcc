@@ -29,7 +29,7 @@ use crate::{fsutil, ui};
 /// Profile config files backed up before every sync that writes, even when the
 /// plan leaves them as they are. Everything the plan overwrites or removes is
 /// backed up as well (see [`backup`]).
-const BACKED_UP: &[&str] = &["settings.json", "settings.local.json", ".claude.json"];
+pub(crate) const BACKED_UP: &[&str] = &["settings.json", "settings.local.json", ".claude.json"];
 
 /// How `mcc sync` asks the user to confirm a setting it takes into the
 /// default, or a shared secret it copies from it: at the terminal, or
@@ -79,6 +79,9 @@ pub(crate) fn run_with(
     args: &SyncArgs,
     ask: &mut dyn Ask,
 ) -> Result<()> {
+    if let Some(peer) = &args.with {
+        return super::sync_pair::run(paths, cfg, args, peer, ask);
+    }
     if !paths.default_dir.is_dir() {
         return Err(CliError::runtime(format!(
             "the default profile {} does not exist, so there is nothing to sync from",
@@ -505,7 +508,10 @@ pub(crate) struct Consent {
 /// declined earlier (in `previous`) is not asked about again; a dry run
 /// would ask; with no terminal (`--yes` never agrees) it is skipped. Then
 /// plan again with those agreed to. `approved` were agreed to already.
+/// `source`: where the secrets come from, as the prompt names it ("the
+/// default", or a pair sync's other profile).
 pub(crate) fn plan_asking(
+    source: &str,
     alias: &str,
     approved: &BTreeSet<String>,
     previous: Option<&Manifest>,
@@ -523,7 +529,7 @@ pub(crate) fn plan_asking(
         } else if !ask.interactive() {
             Outcome::Skipped("a shared secret is only synced once you agree at a terminal")
         } else if ask.confirm(&format!(
-            "Sync {} ({}) from the default to \"{alias}\"? Its value is not shown.",
+            "Sync {} ({}) from {source} to \"{alias}\"? Its value is not shown.",
             h.label(),
             Category::SharedSecret.as_str()
         ))? {
@@ -847,6 +853,7 @@ fn sync_one(
     let step = steps.start("Compare with the default profile");
     let previous = load_manifest(paths, &dir);
     let (plan, consent) = plan_asking(
+        "the default",
         alias,
         approved,
         previous.as_ref(),
@@ -906,6 +913,7 @@ fn sync_one(
     }
     let mut next = plan.manifest(previous.as_ref());
     next.declined_secrets.extend(consent.declined.clone());
+    manifest::keep_pairs(&mut next, &dir);
 
     if plan.actionable() == 0 {
         // Nothing to copy, but record what the profile matches, so the next
@@ -1566,6 +1574,7 @@ mod tests {
             prune: false,
             force,
             only: Some(vec!["settings".into()]),
+            with: None,
             yes: false,
         };
         run_with(paths, cfg, &args, ask).unwrap();

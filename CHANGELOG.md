@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- `mcc sync ALIAS --with PEER` syncs two profiles on this machine with each other, both ways, without the default. A path, MCP server or `settings.json` key changed in one of them since their last pair sync is copied to the other (its paths rewritten to that profile's dir); one changed in both, or on their first pair sync different in the two, is a conflict kept in both. Each profile keeps its record of the pair in its `.mcc-sync.json` (`pairs`), apart from what the default wrote. The output has one section per profile listing what it gets and its conflicts, and `--dry-run` writes nothing. Only the two profiles are written: never the default, another profile or `config.toml`. Account-bound keys and each profile's overlay keys stay its own, a shared secret is copied only once you agree at a terminal, items linked to the default and shared plugins are left alone, nothing only one profile has is removed (a file or symlink standing where the other has a folder is replaced once you confirm), and what is overwritten is backed up first; if either profile fails to be written, both are rolled back. The default can't be either profile, and `--all`, `--force` and `--prune` are refused. Both profiles must be on this machine for now. ([#141](https://github.com/luongnv89/mcc/issues/141))
+
 ### Changed
 
 - `mcc usage` no longer reads the machines under `[machines]` over SSH by default, which slowed every run down: it shows this machine's accounts alone unless you pass `--remote`. `mcc usage --remote` (table or `--json-v2`, with `--all` too) reads them as before; it can't be combined with `PROFILE`, `--json` or `--only`, and fails with a hint when no machine is set up.

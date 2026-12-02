@@ -325,6 +325,9 @@ pub struct Rewriter {
     copied: Vec<String>,
     abs_to: String,
     home_rel_to: Option<String>,
+    /// The source dir relative to home (`.claude` for the default), so
+    /// [`Rewriter::unapply`] can map `~` paths back.
+    home_rel_from: Option<String>,
     from_dir: PathBuf,
     from_dir_real: PathBuf,
     to_dir: PathBuf,
@@ -335,6 +338,14 @@ pub struct Rewriter {
     back: Regex,
     /// Sorts `settings.json` keys: account-bound ones are never copied.
     classifier: Classifier,
+    /// The flat `settings.json` keys the source profile's own overlay sets
+    /// in a pair sync ([`Rewriter::between`]): its own, so they never
+    /// reach the other profile, which keeps its values. Empty from the
+    /// default.
+    source_own: BTreeSet<String>,
+    /// The source profile's overlay replaces `env` whole: every
+    /// `env.NAME` is its own.
+    source_own_env: bool,
 }
 
 impl Rewriter {
@@ -368,6 +379,7 @@ impl Rewriter {
             copied,
             abs_to: to_dir.to_string_lossy().to_string(),
             home_rel_to,
+            home_rel_from: Some(".claude".into()),
             from_dir: paths.default_dir.clone(),
             from_dir_real: std::fs::canonicalize(&paths.default_dir)
                 .unwrap_or_else(|_| paths.default_dir.clone()),
@@ -375,7 +387,64 @@ impl Rewriter {
             overlay: None,
             back,
             classifier: Classifier::new(sync_cfg),
+            source_own: BTreeSet::new(),
+            source_own_env: false,
         }
+    }
+
+    /// The rewriter for a pair sync (`mcc sync ALIAS --with PEER`, #141)
+    /// from the profile at `from_dir` to the profile at `to_dir`, both
+    /// registered profiles (never the default): `from_dir`'s paths (absolute,
+    /// or from `~`/`$HOME`) pointing at what is synced become `to_dir`'s,
+    /// so content that differs only in its profile's path is the same.
+    /// `to_dir`'s overlay is applied as [`Rewriter::for_profile`] does, and
+    /// the keys `from_dir`'s overlay sets are left as `to_dir` has them
+    /// ([`Rewriter::source_owns`]). Fails when either overlay is invalid.
+    pub fn between(paths: &Paths, cfg: &Config, from_dir: &Path, to_dir: &Path) -> Result<Self> {
+        let mut rw = Self::for_profile(paths, cfg, to_dir)?;
+        let from = cfg.profiles.values().find(|p| p.dir == from_dir);
+        if from.is_some_and(crate::plugins::shared) {
+            rw = rw.sharing_plugins();
+        }
+        let home_rel_from = from_dir
+            .strip_prefix(&paths.home)
+            .ok()
+            .map(|r| r.to_string_lossy().to_string());
+        let rel_from = match &home_rel_from {
+            Some(rel) => format!(r"|(?P<p>~|\$HOME|\$\{{HOME\}})/{}", regex::escape(rel)),
+            None => String::new(),
+        };
+        rw.re = Regex::new(&format!(
+            r#"(?:{}{rel_from})(?P<b>$|[/"'\s),;:\]}}])"#,
+            regex::escape(&from_dir.to_string_lossy())
+        ))
+        .expect("escaped regex");
+        rw.home_rel_from = home_rel_from;
+        rw.from_dir = from_dir.to_path_buf();
+        rw.from_dir_real =
+            std::fs::canonicalize(from_dir).unwrap_or_else(|_| from_dir.to_path_buf());
+        if let Some(own) = settings_overlay(from.and_then(|p| p.settings.as_ref()), from_dir)? {
+            for (k, v) in own {
+                match (k.as_str(), v) {
+                    ("env", Value::Object(vars)) => rw.source_own.extend(
+                        vars.keys()
+                            .map(|n| format!("{}{n}", settings_sync::ENV_PREFIX)),
+                    ),
+                    ("env", _) => rw.source_own_env = true,
+                    _ => {
+                        rw.source_own.insert(k);
+                    }
+                }
+            }
+        }
+        Ok(rw)
+    }
+
+    /// Whether the flat settings key `key` is the source profile's own in a
+    /// pair sync: set by its overlay, so never copied ([`Rewriter::between`]).
+    fn source_owns(&self, key: &str) -> bool {
+        self.source_own.contains(key)
+            || (self.source_own_env && (key == "env" || key.starts_with(settings_sync::ENV_PREFIX)))
     }
 
     /// The default's settings object `obj` as it may reach this profile:
@@ -521,9 +590,9 @@ impl Rewriter {
                         return whole.as_str().to_string();
                     }
                 }
-                let p = &c["p"];
-                let target = match (&self.home_rel_to, p) {
-                    (Some(rel), "~" | "$HOME" | "${HOME}") => format!("{p}/{rel}"),
+                // A pair's absolute source path has no `p`.
+                let target = match (&self.home_rel_to, c.name("p").map(|p| p.as_str())) {
+                    (Some(rel), Some(p @ ("~" | "$HOME" | "${HOME}"))) => format!("{p}/{rel}"),
                     _ => self.abs_to.clone(),
                 };
                 format!("{target}{}", &c["b"])
@@ -555,9 +624,9 @@ impl Rewriter {
                         return whole.as_str().to_string();
                     }
                 }
-                let from = match c.name("p") {
-                    Some(p) => format!("{}/.claude", p.as_str()),
-                    None => self.from_dir.to_string_lossy().to_string(),
+                let from = match (c.name("p"), &self.home_rel_from) {
+                    (Some(p), Some(rel)) => format!("{}/{rel}", p.as_str()),
+                    _ => self.from_dir.to_string_lossy().to_string(),
                 };
                 format!("{from}{}", &c["b"])
             })
@@ -1123,6 +1192,14 @@ pub fn desired_bytes(src: &Path, rewrite: bool, rw: &Rewriter) -> Result<Vec<u8>
         for (k, v) in rw.own_account_keys(src) {
             settings_sync::set_flat(&mut kept, &k, Some(v));
             changed = true;
+        }
+        if rw.settings_file(src) {
+            for k in settings_sync::flatten(&kept).keys() {
+                if rw.source_owns(k) {
+                    settings_sync::set_flat(&mut kept, k, None);
+                    changed = true;
+                }
+            }
         }
         if changed {
             bytes = serde_json::to_vec_pretty(&Value::Object(kept))?;
@@ -1841,7 +1918,7 @@ fn plan_settings(
             .max(rw.classifier.category(&k, p));
         let take = if view.overlaid(&k) {
             w != p
-        } else if rw.classifier.is_account_bound(&k) || w == p {
+        } else if rw.classifier.is_account_bound(&k) || rw.source_owns(&k) || w == p {
             false
         } else {
             // The same reading `mcc sync` takes profile changes by.
@@ -2259,6 +2336,53 @@ mod tests {
             "/h/.claude/plugins/installed_plugins.json"
         );
         assert_eq!(rw.apply("~/.claude/skills"), "~/.mcc/profiles/w/skills");
+    }
+
+    /// A pair sync's rewriter (#141) maps one profile's paths to the
+    /// other's, and back, and leaves the default's paths alone.
+    #[test]
+    fn rewriter_between_two_profiles() {
+        let paths = Paths::new("/h".into());
+        let cfg: Config = toml::from_str(
+            "[profiles.a]\ndir = \"/h/.mcc/profiles/a\"\nmode = \"clone\"\ncreated_at = \"t\"\n[profiles.a.settings]\nmodel = \"haiku\"\n[profiles.a.settings.env]\nFOO = \"1\"\n[profiles.b]\ndir = \"/h/.mcc/profiles/b\"\nmode = \"clone\"\ncreated_at = \"t\"\n",
+        )
+        .unwrap();
+        let (a, b) = (paths.profile_dir("a"), paths.profile_dir("b"));
+        let rw = Rewriter::between(&paths, &cfg, &a, &b).unwrap();
+        assert_eq!(
+            rw.apply("bash '/h/.mcc/profiles/a/hooks/x.sh'"),
+            "bash '/h/.mcc/profiles/b/hooks/x.sh'"
+        );
+        assert_eq!(
+            rw.apply("~/.mcc/profiles/a/skills"),
+            "~/.mcc/profiles/b/skills"
+        );
+        assert_eq!(rw.apply("$HOME/.mcc/profiles/a"), "$HOME/.mcc/profiles/b");
+        assert_eq!(rw.apply("\"/h/.mcc/profiles/a\""), "\"/h/.mcc/profiles/b\"");
+        // Not synced, another dir, or the default's: left as they are.
+        assert_eq!(
+            rw.apply("/h/.mcc/profiles/a/projects"),
+            "/h/.mcc/profiles/a/projects"
+        );
+        assert_eq!(
+            rw.apply("/h/.mcc/profiles/ab/skills"),
+            "/h/.mcc/profiles/ab/skills"
+        );
+        assert_eq!(rw.apply("~/.claude/skills/x"), "~/.claude/skills/x");
+        assert_eq!(
+            rw.to_default(&Value::from("~/.mcc/profiles/b/skills/s")),
+            Some(Value::from("~/.mcc/profiles/a/skills/s"))
+        );
+        // a's overlay keys are a's own; b's rewriter for a has none of b's.
+        assert!(rw.source_owns("model") && rw.source_owns("env.FOO"));
+        assert!(!rw.source_owns("env.BAR") && !rw.source_owns("theme"));
+        let back = Rewriter::between(&paths, &cfg, &b, &a).unwrap();
+        assert!(!back.source_owns("model"));
+        assert!(back.has_overlay());
+        assert_eq!(
+            back.apply("/h/.mcc/profiles/b/agents"),
+            "/h/.mcc/profiles/a/agents"
+        );
     }
 
     #[test]

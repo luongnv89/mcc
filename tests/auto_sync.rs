@@ -858,3 +858,45 @@ fn a_launch_never_copies_a_shared_secret_of_the_default_local_settings() {
     let log = sb.read(".mcc/logs/mcc.log");
     assert!(!log.contains(&token) && !log.contains(&rotated));
 }
+
+/// A pair sync (#141) changes only its two profiles: launching any profile
+/// afterwards spreads none of it to the others, and the default and each
+/// profile's record of it stay as they were.
+#[test]
+fn a_launch_after_a_pair_sync_spreads_nothing_to_other_profiles() {
+    let sb = sandbox();
+    with_profile(&sb, "third", "--clone");
+    let record = |alias: &str| {
+        let mut m = json(
+            sb.read(&format!(".mcc/profiles/{alias}/.mcc-sync.json"))
+                .as_bytes(),
+        );
+        m.as_object_mut().unwrap().remove("pairs");
+        m
+    };
+    let before = (record("work"), record("lab"), record("third"));
+    sb.mcc()
+        .args(["sync", "work", "--with", "lab"])
+        .assert()
+        .success();
+    sb.write(".mcc/profiles/work/skills/gamma/SKILL.md", "from work");
+    sb.write(".mcc/profiles/work/CLAUDE.md", "# work's rules\n");
+    sb.mcc()
+        .args(["sync", "work", "--with", "lab"])
+        .assert()
+        .success();
+    assert_eq!(sb.read(".mcc/profiles/lab/CLAUDE.md"), "# work's rules\n");
+
+    for alias in ["third", "work", "lab"] {
+        launch(&sb, alias);
+    }
+    assert!(!sb.exists(".mcc/profiles/third/skills/gamma"));
+    assert_eq!(sb.read(".mcc/profiles/third/CLAUDE.md"), "# my rules\n");
+    assert!(!sb.exists(".claude/skills/gamma"));
+    assert_eq!(sb.read(".claude/CLAUDE.md"), "# my rules\n");
+    // work and lab keep what the pair gave them: their own edits, as a sync
+    // from the default sees them.
+    assert_eq!(sb.read(".mcc/profiles/work/CLAUDE.md"), "# work's rules\n");
+    assert_eq!(sb.read(".mcc/profiles/lab/CLAUDE.md"), "# work's rules\n");
+    assert_eq!((record("work"), record("lab"), record("third")), before);
+}

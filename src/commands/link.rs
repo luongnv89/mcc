@@ -272,6 +272,16 @@ fn remove_asides(paths: &Paths, asides: &[PathBuf], links_only: bool) {
     }
 }
 
+/// Save `next` as the profile's sync record, its pair-sync records kept
+/// ([`manifest::keep_pairs`]); undone by restoring the whole file as it was.
+fn save_keeping_pairs(mut next: Manifest, dir: &Path, undo: &mut Transaction<Undo>) -> Result<()> {
+    let original = manifest::load_record(dir).manifest().cloned();
+    manifest::keep_pairs(&mut next, dir);
+    next.save(dir)?;
+    undo.record(Undo::Manifest(dir.to_path_buf(), original));
+    Ok(())
+}
+
 /// The profile's sync manifest as `(found, previous)`; `found` is false when
 /// it can't be read (it is then left as it is).
 fn load_manifest(paths: &Paths, dir: &Path) -> (bool, Option<Manifest>) {
@@ -638,10 +648,9 @@ fn disable(
             // changes from edits made in the profile.
             if let (true, previous) = load_manifest(paths, dir) {
                 let rels: Vec<PathBuf> = copy_in.iter().map(|(_, rel, _)| rel.clone()).collect();
-                let mut base = previous.clone().unwrap_or_default();
+                let mut base = previous.unwrap_or_default();
                 forget(&mut base, &rels);
-                plan.manifest(Some(&base)).save(dir)?;
-                undo.record(Undo::Manifest(dir.to_path_buf(), previous));
+                save_keeping_pairs(plan.manifest(Some(&base)), dir, &mut undo)?;
             }
         }
         let p = cfg.profiles.get_mut(alias).expect("checked above");
@@ -870,10 +879,9 @@ fn disable_plugins(paths: &Paths, cfg: &mut Config, alias: &str, dir: &Path) -> 
         )?;
         copied = plan.count(copy::Action::Add);
         if let (true, previous) = load_manifest(paths, dir) {
-            let mut base = previous.clone().unwrap_or_default();
+            let mut base = previous.unwrap_or_default();
             forget(&mut base, &[PathBuf::from(plugins::DIR)]);
-            plan.manifest(Some(&base)).save(dir)?;
-            undo.record(Undo::Manifest(dir.to_path_buf(), previous));
+            save_keeping_pairs(plan.manifest(Some(&base)), dir, &mut undo)?;
         }
         step.ok(&format!("{copied} item(s) copied"));
 

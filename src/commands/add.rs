@@ -929,8 +929,14 @@ fn clone_setup(
     if plugins::in_link(link) {
         rw = rw.sharing_plugins();
     }
-    let (plan, consent) =
-        super::sync::plan_asking(alias, &BTreeSet::new(), None, false, ask, &mut |approved| {
+    let (plan, consent) = super::sync::plan_asking(
+        "the default",
+        alias,
+        &BTreeSet::new(),
+        None,
+        false,
+        ask,
+        &mut |approved| {
             copy::plan_with(
                 &paths.default_dir,
                 &paths.default_json,
@@ -943,7 +949,8 @@ fn clone_setup(
                     ..copy::Base::default()
                 },
             )
-        })?;
+        },
+    )?;
     super::sync::report_secrets(&consent, &format!("mcc sync {alias}"));
     for rel in &plan.unreadable {
         ui::warn(&format!(
@@ -962,6 +969,7 @@ fn clone_setup(
     // from edits made in the profile.
     let mut record = plan.manifest(None);
     record.declined_secrets.extend(consent.declined);
+    crate::manifest::keep_pairs(&mut record, profile_dir);
     record.save(profile_dir)?;
     super::link::link_new_profile(paths, profile_dir, link)?;
     let groups: Vec<String> = plan

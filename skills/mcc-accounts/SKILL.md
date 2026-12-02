@@ -28,7 +28,7 @@ An account is **user-picked** when the user's words match a profile's name or la
 | know which accounts exist, which one this session or a directory uses, usage, login expiry, setup health | **Inspect** |
 | run a command, or a headless Claude task, as a named profile | **Run as** |
 | move this session or a terminal to another account | **Switch** |
-| change mcc state: map a project, switch the default profile's account, sync, share, rename, add, delete, renew a login | **Manage** |
+| change mcc state: map a project, switch the default profile's account, sync (from the default, or two profiles with each other), share, rename, add, delete, renew a login | **Manage** |
 
 A request that spans branches runs Inspect first, then the others in table order.
 

@@ -49,6 +49,12 @@ pub struct Manifest {
     /// it is not asked about again until the value changes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub declined_secrets: BTreeMap<String, String>,
+    /// `mcc sync ALIAS --with PEER` (#141): for each peer profile, by its
+    /// alias, what the pair sync last wrote into this profile or found it
+    /// sharing with that peer, as a record of its own. A sync from the
+    /// default never reads these; it keeps them as they are.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pairs: BTreeMap<String, Manifest>,
 }
 
 /// The [`Manifest::items`] entry for MCP servers.
@@ -67,6 +73,7 @@ impl Default for Manifest {
             items: BTreeSet::new(),
             settings: BTreeMap::new(),
             declined_secrets: BTreeMap::new(),
+            pairs: BTreeMap::new(),
         }
     }
 }
@@ -89,7 +96,19 @@ impl Loaded {
     }
 }
 
+/// The profile's record of what mcc wrote from the default. A file that
+/// holds only pair-sync records (written by `mcc sync ALIAS --with PEER`
+/// into a profile never synced from the default) is `Missing` here, as it
+/// was before that pair sync: it says nothing about the default.
 pub fn load(profile_dir: &Path) -> Loaded {
+    match load_record(profile_dir) {
+        Loaded::Found(m) if m.only_pairs() => Loaded::Missing,
+        other => other,
+    }
+}
+
+/// The whole file, pair-sync records included ([`Manifest::pairs`]).
+pub fn load_record(profile_dir: &Path) -> Loaded {
     let path = profile_dir.join(FILE);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -103,7 +122,28 @@ pub fn load(profile_dir: &Path) -> Loaded {
     }
 }
 
+/// Carry into `m` the pair-sync records of the file at `profile_dir`
+/// ([`Manifest::pairs`]). A record built on [`load`] has none when the
+/// file holds only them: saving it as it is would drop them, and the next
+/// `mcc sync ALIAS --with PEER` would start over, every one-sided change a
+/// conflict. A sync from the default keeps them as they are.
+pub fn keep_pairs(m: &mut Manifest, profile_dir: &Path) {
+    if let Loaded::Found(on_disk) = load_record(profile_dir) {
+        m.pairs = on_disk.pairs;
+    }
+}
+
 impl Manifest {
+    /// Holds pair-sync records and nothing from the default.
+    fn only_pairs(&self) -> bool {
+        !self.pairs.is_empty()
+            && self.files.is_empty()
+            && self.mcp.is_empty()
+            && self.items.is_empty()
+            && self.settings.is_empty()
+            && self.declined_secrets.is_empty()
+    }
+
     pub fn save(&self, profile_dir: &Path) -> Result<()> {
         let mut text = serde_json::to_string_pretty(self)?;
         text.push('\n');
@@ -208,6 +248,31 @@ mod tests {
             !text.contains("settings\":") && !text.contains("declined"),
             "{text}"
         );
+    }
+
+    /// Pair-sync records (#141) round-trip; a file holding only them reads
+    /// as no record of the default, as before the pair sync wrote it.
+    #[test]
+    fn pair_records_round_trip_and_alone_are_no_default_record() {
+        let d = tempfile::tempdir().unwrap();
+        let mut pair = Manifest::default();
+        pair.files.insert("CLAUDE.md".into(), hash_file(b"x"));
+        let mut m = Manifest::default();
+        m.pairs.insert("lab".into(), pair.clone());
+        m.save(d.path()).unwrap();
+        assert!(matches!(load(d.path()), Loaded::Missing));
+        match load_record(d.path()) {
+            Loaded::Found(got) => assert_eq!(got.pairs["lab"], pair),
+            _ => panic!("the pair record must be read back"),
+        }
+        m.items.insert("CLAUDE.md".into());
+        m.save(d.path()).unwrap();
+        match load(d.path()) {
+            Loaded::Found(got) => assert_eq!(got, m),
+            _ => panic!("a record of the default with pairs must load"),
+        }
+        let text = std::fs::read_to_string(d.path().join(FILE)).unwrap();
+        assert!(text.contains("\"pairs\""), "{text}");
     }
 
     #[test]
