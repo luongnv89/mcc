@@ -8,8 +8,10 @@
 //! own `.mcc-sync.json` per peer ([`Manifest::pairs`]). So a path, MCP server or
 //! settings key changed in one profile only is copied to the other; one
 //! changed in both, or on the first pair sync one they have differently, is a
-//! conflict kept in both. Nothing is removed (there is no `--prune`), and no
-//! conflict is overwritten (there is no `--force`).
+//! conflict kept in both. Nothing only one profile has is removed (there is
+//! no `--prune`; a file or symlink standing where the other has a folder is
+//! replaced once the user confirms), and no conflict is overwritten (there is
+//! no `--force`).
 //!
 //! Neither profile may be the default: its MCP servers live in
 //! `~/.claude.json`, and profiles link to it and share its plugins. Items either
@@ -118,7 +120,7 @@ pub(crate) fn run(
         (
             args.prune,
             "--prune",
-            "a pair sync never removes anything: remove the path from both profiles yourself",
+            "a pair sync never removes what only one profile has: remove the path from both profiles yourself",
         ),
     ] {
         if set {
@@ -127,7 +129,7 @@ pub(crate) fn run(
                 match flag {
                     "--all" => "names more than two profiles",
                     "--force" => "overwrites a conflict",
-                    _ => "removes anything",
+                    _ => "removes what only one profile has",
                 }
             ))
             .hint(hint)
@@ -196,21 +198,30 @@ pub(crate) fn run(
     }
     let spec = full.without(&linked);
 
-    let side = |name: &str, dir: &Path, other: &str, other_dir: &Path| -> Result<Side> {
-        let record = load_record(paths, name, dir)?;
-        let base = pair_base(record.pairs.get(other), &spec, dir);
-        Ok(Side {
-            alias: name.to_string(),
-            dir: dir.to_path_buf(),
-            record,
-            base,
-            rw: Rewriter::between(paths, cfg, other_dir, dir)?,
-            consent: Consent::default(),
-            plan: Plan::default(),
-        })
-    };
-    let mut a = side(alias, &a_dir, peer, &b_dir)?;
-    let mut b = side(peer, &b_dir, alias, &a_dir)?;
+    let (a_record, b_record) = (
+        load_record(paths, alias, &a_dir)?,
+        load_record(paths, peer, &b_dir)?,
+    );
+    // A record of the pair is used only while both profiles have theirs:
+    // one alone (the other's lost, or a new profile under the peer's
+    // alias) would let its side's content win where the other can't tell.
+    let paired = a_record.pairs.contains_key(peer) && b_record.pairs.contains_key(alias);
+    let side =
+        |name: &str, dir: &Path, record: Manifest, other: &str, other_dir: &Path| -> Result<Side> {
+            let previous = record.pairs.get(other).filter(|_| paired);
+            let base = pair_base(previous, &spec, dir);
+            Ok(Side {
+                alias: name.to_string(),
+                dir: dir.to_path_buf(),
+                record,
+                base,
+                rw: Rewriter::between(paths, cfg, other_dir, dir)?,
+                consent: Consent::default(),
+                plan: Plan::default(),
+            })
+        };
+    let mut a = side(alias, &a_dir, a_record, peer, &b_dir)?;
+    let mut b = side(peer, &b_dir, b_record, alias, &a_dir)?;
     for (into, from) in [(&mut a, &b_dir), (&mut b, &a_dir)] {
         let source = format!("\"{}\"", if into.alias == alias { peer } else { alias });
         let (plan, consent) = sync_cmd::plan_asking(
@@ -226,6 +237,15 @@ pub(crate) fn run(
         into.consent = consent;
     }
     reconcile(&mut a, &mut b, &spec)?;
+    for (into, from) in [(&a, peer), (&b, alias)] {
+        for rel in &into.plan.unreadable {
+            ui::warn(&format!(
+                "\"{from}\"'s {} is not a JSON object (or not valid JSON), so it is not synced to \"{}\": the keys tied to one account in it can't be told apart; fix it, then sync them again",
+                rel.display(),
+                into.alias
+            ));
+        }
+    }
 
     report(&a, peer, args.dry_run);
     report(&b, alias, args.dry_run);
