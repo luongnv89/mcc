@@ -202,6 +202,8 @@ if grep -q '"schema": "mcc-usage/1"' "$export_file" 2>/dev/null && ! grep -q '@'
 else
   report fail "statusline writes the usage export" "$out$(cat "$export_file" 2>&1)"
 fi
+ok "statusline install --all-profiles" statusline install --all-profiles
+ok "statusline uninstall --all-profiles" statusline uninstall --all-profiles
 shows "completions zsh" "#compdef mcc" completions zsh
 ok "completions bash" completions bash
 ok "completions fish" completions fish

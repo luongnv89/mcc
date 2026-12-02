@@ -616,7 +616,7 @@ pub enum Command {
 
     /// Show the active profile in Claude Code's status line and cache its rate limits (opt-in)
     #[command(
-        after_help = "Examples:\n  mcc statusline install         Wrap your statusLine in ~/.claude/settings.json\n  mcc statusline install --prefix\n                                 …and start the status line with the profile's name, e.g. [work]\n                                 ([work · Acme] with a label, in the profile's color)\n  mcc statusline uninstall       Put the previous statusLine back everywhere mcc installed it\n\n`install` and `uninstall` change the default profile's settings\n(~/.claude/settings.json; a symlinked file stays a symlink), as `mcc sync`\ndoes with settings changed in a profile (backed up to ~/.claude/.mcc-backup/).\n`install` backs the file up to ~/.mcc/backups/ first,\nkeeps your statusLine command and sets `mcc statusline` in its place; running\nit again never wraps the shim twice. Profiles receive it with their next\n`mcc sync`; when [sync] exclude has \"settings\", install offers to add it to\neach profile directly (`--yes` accepts).\n\nClaude Code then runs `mcc statusline` on every status-line refresh, with the\nsession's JSON on stdin. The shim works out the profile from CLAUDE_CONFIG_DIR\n(unset means the default profile), saves the 5-hour and weekly rate limits in\nthat JSON to ~/.mcc/state/<profile>/usage.json, runs your previous statusLine\ncommand with the same stdin and prints its output. It never touches\ncredentials and never writes ~/.mcc/config.toml. Claude Code sends rate limits\nonly to Pro and Max subscribers, after the session's first response, so an idle\nprofile's file goes stale. A statusLine in a project's own .claude/settings.json\noverrides the shim there."
+        after_help = "Examples:\n  mcc statusline install         Wrap your statusLine in ~/.claude/settings.json\n  mcc statusline install --prefix\n                                 …and start the status line with the profile's name, e.g. [work]\n                                 ([work · Acme] with a label, in the profile's color)\n  mcc statusline install --all-profiles\n                                 …in every subscription profile too, each keeping its own statusLine\n  mcc statusline uninstall       Put the previous statusLine back everywhere mcc installed it\n\n`install` and `uninstall` change the default profile's settings\n(~/.claude/settings.json; a symlinked file stays a symlink), as `mcc sync`\ndoes with settings changed in a profile (backed up to ~/.claude/.mcc-backup/).\n`install` backs the file up to ~/.mcc/backups/ first,\nkeeps your statusLine command and sets `mcc statusline` in its place; running\nit again never wraps the shim twice. Profiles receive it with their next\n`mcc sync`; when [sync] exclude has \"settings\", install offers to add it to\neach profile directly (`--yes` accepts). `--all-profiles` puts it in every\nsubscription profile's own settings.json now, synced or not (API-key profiles\nhave theirs already). `mcc doctor` and `mcc add` offer that once at a terminal;\nthe answer is kept in [statusline] all_profiles and `uninstall` records a no.\n\nClaude Code then runs `mcc statusline` on every status-line refresh, with the\nsession's JSON on stdin. The shim works out the profile from CLAUDE_CONFIG_DIR\n(unset means the default profile), saves the 5-hour and weekly rate limits in\nthat JSON to ~/.mcc/state/<profile>/usage.json, runs your previous statusLine\ncommand with the same stdin and prints its output. It never touches\ncredentials and never writes ~/.mcc/config.toml. Claude Code sends rate limits\nonly to Pro and Max subscribers, after the session's first response, so an idle\nprofile's file goes stale. A statusLine in a project's own .claude/settings.json\noverrides the shim there."
     )]
     Statusline(StatuslineArgs),
 
@@ -1216,10 +1216,18 @@ pub enum StatuslineAction {
         /// Also add it to profiles that don't sync settings, without asking
         #[arg(short, long)]
         yes: bool,
+
+        /// Install it in the default profile and in every subscription (OAuth) profile's own settings.json, each keeping its own statusLine
+        #[arg(long)]
+        all_profiles: bool,
     },
 
     /// Restore the previous statusLine wherever the shim is set
-    Uninstall,
+    Uninstall {
+        /// In every profile (what uninstall always does; accepted for symmetry with `install --all-profiles`)
+        #[arg(long)]
+        all_profiles: bool,
+    },
 }
 
 #[derive(Debug, Args)]

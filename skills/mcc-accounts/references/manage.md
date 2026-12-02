@@ -24,7 +24,7 @@ Pass `-y`/`--yes` only after the user confirmed. With `MCC_NON_INTERACTIVE=1`, a
 | `mcc share <p> --allow-cross-org` | Shares sessions across organizations (work and personal) | hand off: it needs the user at a prompt | — |
 | `mcc link <p> [items]` / `plugins` | Items or plugins write through to the default's copy | confirm (edits then reach the default) | `mcc link <p>` |
 | `mcc refresh-launchers [p…]` | Rewrites launchers from current templates | run when `launcher_current` is `false` | `mcc list --json-v2` → `launcher_current` |
-| `mcc statusline install` / `uninstall` | Edits `~/.claude/settings.json` (after a backup) | confirm | `mcc doctor --json-v2` |
+| `mcc statusline install` / `uninstall` | Edits `~/.claude/settings.json` (after a backup); `--all-profiles` also edits every subscription profile's `settings.json` and records the answer in `[statusline] all_profiles` | confirm | `mcc doctor --json-v2` |
 | `mcc login <p> --refresh-only` | Runs one tiny `claude -p` as `<p>` so Claude Code refreshes its token. Spends a little quota; usually does not move the login deadline | confirm | `mcc usage --json-v2` → `login_expires_at` |
 | `mcc login <p>` | Browser sign-in that renews the login | hand off | `mcc usage --json-v2` → `login_warning` |
 | `mcc add <p> --clone` | New profile, launcher, and rc alias; ends with a browser sign-in | hand off | `mcc list --json-v2` |

@@ -212,7 +212,8 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     let paths = paths::Paths::from_env()?;
     if let Command::Doctor(args) = &command {
         // Read-only, even on first use: no lock, no first-run setup, and
-        // logging only into an existing ~/.mcc/logs.
+        // logging only into an existing ~/.mcc/logs. Only an answer to the
+        // one-time statusline offer at a terminal takes the lock (#154).
         log::init_if_present(paths.log_file.clone());
         log_invocation();
         let cfg = config::Config::load(&paths.config_file)?;
@@ -359,7 +360,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Remote(args) => commands::remote::run(&paths, &cfg, &args),
         Command::Devin(args) => commands::devin::run(&paths, &args),
         Command::RefreshLaunchers(args) => commands::refresh_launchers::run(&paths, &cfg, &args),
-        Command::Statusline(args) => commands::statusline::run(&paths, &cfg, &args),
+        Command::Statusline(args) => commands::statusline::run(&paths, &mut cfg, &args),
         Command::Completions(_)
         | Command::Config(_)
         | Command::Doctor(_)

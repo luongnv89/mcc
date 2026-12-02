@@ -6,7 +6,11 @@
 //! receive the shim with their settings on the next `mcc sync`; when
 //! `[sync] exclude` has `settings`, `install` offers to add it to each profile
 //! directly, which keeps that profile's own `statusLine` in
-//! `~/.mcc/state/<alias>/statusline.json`.
+//! `~/.mcc/state/<alias>/statusline.json`. `install --all-profiles` puts it
+//! in every subscription (OAuth) profile's own `settings.json` the same way,
+//! synced or not, so each keeps and chains its own `statusLine` (#154); `mcc
+//! doctor` and `mcc add` offer that once, at a terminal, and the answer is
+//! kept in `[statusline] all_profiles` ([`ask_offer`]).
 //!
 //! Claude Code runs the shim (bare `mcc statusline`) on every status-line
 //! refresh with the session's JSON on stdin. It works out the profile from
@@ -28,11 +32,13 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
 use crate::cli::{StatuslineAction, StatuslineArgs};
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::copy::{self, Rewriter};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::{fsutil, ui};
+
+use super::sync::Ask;
 
 /// The default profile's name in `~/.mcc/state/`.
 pub const DEFAULT_PROFILE: &str = "default";
@@ -44,10 +50,15 @@ pub const RECORD_FILE: &str = "statusline.json";
 /// prints instead of recursing.
 const NESTED_ENV: &str = "MCC_STATUSLINE_NESTED";
 
-pub fn run(paths: &Paths, cfg: &Config, args: &StatuslineArgs) -> Result<()> {
+pub fn run(paths: &Paths, cfg: &mut Config, args: &StatuslineArgs) -> Result<()> {
     match &args.action {
-        Some(StatuslineAction::Install { prefix, yes }) => install(paths, cfg, *prefix, *yes),
-        Some(StatuslineAction::Uninstall) => uninstall(paths, cfg),
+        Some(StatuslineAction::Install {
+            prefix,
+            yes,
+            all_profiles,
+        }) => install(paths, cfg, *prefix, *yes, *all_profiles),
+        // Uninstall always covers every profile; the flag is for symmetry.
+        Some(StatuslineAction::Uninstall { .. }) => uninstall(paths, cfg),
         None => render(paths, args.prefix),
     }
 }
@@ -498,6 +509,29 @@ fn install_into(
     settings_path: &Path,
     cmd: &str,
 ) -> Result<Installed> {
+    install_into_with(paths, profile, settings_path, cmd, true)
+}
+
+/// Whether putting the shim into profile `alias`'s `settings_path` (for
+/// `--all-profiles` or `mcc add` after a yes) records its statusLine. Not
+/// when its settings are synced and it has no `statusLine` of its own: like
+/// a profile that got the shim through `mcc sync`, it then follows the
+/// default's previous statusLine (rewritten), in the shim and on
+/// `uninstall`, which an empty record of its own would hide.
+fn records_own(cfg: &Config, settings_path: &Path) -> bool {
+    cfg.sync.exclude.iter().any(|g| g == "settings")
+        || read_settings(settings_path).map_or(true, |s| s.contains_key("statusLine"))
+}
+
+/// [`install_into`], writing the record of what the shim replaced only when
+/// `record` is set.
+fn install_into_with(
+    paths: &Paths,
+    profile: &str,
+    settings_path: &Path,
+    cmd: &str,
+    record: bool,
+) -> Result<Installed> {
     let mut settings = read_settings(settings_path)?;
     let current = settings.get("statusLine").cloned();
     if let Some(existing) = statusline_command(&settings).filter(|c| is_shim(c)) {
@@ -512,15 +546,17 @@ fn install_into(
         return Ok(Installed::Updated(backup));
     }
     let backup = backup_settings(paths, profile, settings_path)?;
-    let record = Record {
-        settings: settings_path.to_path_buf(),
-        original: current.clone(),
-        installed_at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-    };
-    write_json(
-        &record_path(paths, profile),
-        &serde_json::to_value(&record).context("serializing the statusLine record")?,
-    )?;
+    if record {
+        let record = Record {
+            settings: settings_path.to_path_buf(),
+            original: current.clone(),
+            installed_at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        };
+        write_json(
+            &record_path(paths, profile),
+            &serde_json::to_value(&record).context("serializing the statusLine record")?,
+        )?;
+    }
     // Keep the previous statusLine's other fields (such as `padding`).
     let mut sl = match current {
         Some(Value::Object(m)) => m,
@@ -561,7 +597,13 @@ pub(crate) fn install_in_overlay(paths: &Paths, alias: &str, dir: &Path) -> Resu
     write_json(&overlay_path, &Value::Object(overlay))
 }
 
-fn install(paths: &Paths, cfg: &Config, prefix: bool, yes: bool) -> Result<()> {
+fn install(
+    paths: &Paths,
+    cfg: &mut Config,
+    prefix: bool,
+    yes: bool,
+    all_profiles: bool,
+) -> Result<()> {
     ui::header("Install the mcc statusline");
     if !paths.default_dir.is_dir() {
         return Err(CliError::usage(format!(
@@ -583,7 +625,10 @@ fn install(paths: &Paths, cfg: &Config, prefix: bool, yes: bool) -> Result<()> {
         .iter()
         .filter(|(_, p)| p.dir.is_dir())
         .collect();
-    if !excluded {
+    if all_profiles {
+        // Asking for every profile is the consent: nothing more is asked.
+        warnings += install_in_profiles(paths, cfg, &cmd);
+    } else if !excluded {
         if !profiles.is_empty() {
             ui::hint(
                 "profiles get it with their settings on the next `mcc sync` (e.g. `mcc sync --all --only settings`)",
@@ -652,7 +697,222 @@ fn install(paths: &Paths, cfg: &Config, prefix: bool, yes: bool) -> Result<()> {
         &format!("{}/<profile>/{USAGE_FILE}", paths.display(&paths.state_dir)),
     );
     ui::hint("undo with `mcc statusline uninstall`");
+    if all_profiles && let Err(e) = record_answer(paths, cfg, true) {
+        ui::warn(&format!(
+            "could not record the answer in [statusline]: {e:#}"
+        ));
+    }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Every profile (#154)
+// ---------------------------------------------------------------------------
+
+/// The profiles `--all-profiles` installs in, with their `settings.json`:
+/// each subscription (OAuth) profile whose directory exists. Then the ones
+/// it skips, and why: an API-key profile, which `mcc add` gives the shim
+/// through its settings overlay, and a profile whose overlay sets a
+/// `statusLine` of its own, which `mcc sync` would put back.
+type Targets = (Vec<(String, PathBuf)>, Vec<(String, &'static str)>);
+
+fn profile_targets(cfg: &Config) -> Targets {
+    let (mut targets, mut skipped) = (Vec::new(), Vec::new());
+    for (alias, p) in cfg.profiles.iter().filter(|(_, p)| p.dir.is_dir()) {
+        if p.is_api_key() {
+            skipped.push((
+                alias.clone(),
+                "an API-key profile (`mcc add` puts the statusline in its settings overlay)",
+            ));
+        } else if copy::settings_overlay(p.settings.as_ref(), &p.dir)
+            .ok()
+            .flatten()
+            .is_some_and(|o| o.contains_key("statusLine"))
+        {
+            skipped.push((
+                alias.clone(),
+                "its settings overlay sets its own statusLine, which `mcc sync` puts back",
+            ));
+        } else {
+            targets.push((alias.clone(), p.dir.join(copy::SETTINGS_FILE)));
+        }
+    }
+    (targets, skipped)
+}
+
+/// Put the shim (`cmd`) in each of [`profile_targets`], reporting each;
+/// returns the number of warnings.
+fn install_in_profiles(paths: &Paths, cfg: &Config, cmd: &str) -> usize {
+    let (targets, skipped) = profile_targets(cfg);
+    let mut warnings = 0;
+    for (alias, path) in &targets {
+        let who = format!("profile \"{alias}\"");
+        match install_into_with(paths, alias, path, cmd, records_own(cfg, path)) {
+            Ok(outcome) => report(paths, &who, path, &outcome),
+            Err(e) => {
+                warnings += 1;
+                ui::warn(&format!("{who}: {e:#} — not added"));
+            }
+        }
+    }
+    for (alias, why) in &skipped {
+        ui::info(&format!("profile \"{alias}\": skipped, {why}"));
+    }
+    warnings
+}
+
+/// Where the shim is missing: the default profile and each of
+/// [`profile_targets`] whose `settings.json` doesn't set it.
+fn missing(paths: &Paths, cfg: &Config) -> Vec<String> {
+    let mut out = Vec::new();
+    if paths.default_dir.is_dir() && !shim_set_in(&paths.default_dir.join(copy::SETTINGS_FILE)) {
+        out.push(DEFAULT_PROFILE.to_string());
+    }
+    out.extend(
+        profile_targets(cfg)
+            .0
+            .into_iter()
+            .filter(|(_, path)| !shim_set_in(path))
+            .map(|(alias, _)| alias),
+    );
+    out
+}
+
+/// The shim command to add where it's missing: the default profile's, when
+/// it has one (keeping its `--prefix`), else `bin statusline`.
+fn shim_command_for_all(paths: &Paths, bin: &Path) -> String {
+    read_settings(&paths.default_dir.join(copy::SETTINGS_FILE))
+        .ok()
+        .and_then(|s| {
+            statusline_command(&s)
+                .filter(|c| is_shim(c))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| shim_command(bin, false))
+}
+
+/// Keep the answer to "every profile?" in `[statusline]`, so it isn't asked
+/// again. Needs the config lock.
+fn record_answer(paths: &Paths, cfg: &mut Config, yes: bool) -> Result<()> {
+    if cfg.statusline.all_profiles == Some(yes) {
+        return Ok(());
+    }
+    cfg.statusline.all_profiles = Some(yes);
+    cfg.statusline.all_profiles_answered_at =
+        Some(chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+    cfg.save(&paths.config_file)
+}
+
+/// The one-time offer to install the shim in every profile: asked through
+/// `ask` (no by default), only when it is unanswered, someone is there to
+/// answer, the default profile exists and the shim is missing somewhere.
+/// `None` when nothing was asked. Asks only: [`answer_offer`] acts on it.
+pub(crate) fn ask_offer(paths: &Paths, cfg: &Config, ask: &mut dyn Ask) -> Result<Option<bool>> {
+    if cfg.statusline.all_profiles.is_some() || !ask.interactive() || !paths.default_dir.is_dir() {
+        return Ok(None);
+    }
+    let missing = missing(paths, cfg);
+    if missing.is_empty() {
+        return Ok(None);
+    }
+    let prompt = format!(
+        "Install the mcc statusline in {}? It keeps each profile's own status line and caches its usage in {}, with no network. Asked once",
+        missing.join(", "),
+        paths.display(&paths.state_dir)
+    );
+    ask.confirm(&prompt).map(Some)
+}
+
+/// Act on the offer's answer (config lock held): record it, then on yes
+/// install the shim wherever [`missing`]. `bin` is the mcc to call when the
+/// default profile has no shim yet.
+pub(crate) fn answer_offer(paths: &Paths, cfg: &mut Config, yes: bool, bin: &Path) -> Result<()> {
+    record_answer(paths, cfg, yes)?;
+    if !yes {
+        ui::hint("not asked again; `mcc statusline install --all-profiles` installs it any time");
+        return Ok(());
+    }
+    let cmd = shim_command_for_all(paths, bin);
+    let settings = paths.default_dir.join(copy::SETTINGS_FILE);
+    let outcome = install_into(paths, DEFAULT_PROFILE, &settings, &cmd)?;
+    report(paths, "default profile", &settings, &outcome);
+    let warnings = install_in_profiles(paths, cfg, &cmd);
+    if warnings > 0 {
+        ui::warn(&format!(
+            "statusline installed with {warnings} warning(s) — see above"
+        ));
+    }
+    ui::hint("undo with `mcc statusline uninstall`");
+    Ok(())
+}
+
+/// After `mcc add ALIAS` (config lock held). With a yes recorded, the new
+/// profile gets the shim too, said so on screen; unanswered, the offer
+/// (through `ask`: [`super::sync::Unattended`] for `--yes`). `bin` as for
+/// [`answer_offer`].
+pub(crate) fn after_add(
+    paths: &Paths,
+    cfg: &mut Config,
+    alias: &str,
+    ask: &mut dyn Ask,
+    bin: &Path,
+) -> Result<()> {
+    match cfg.statusline.all_profiles {
+        Some(false) => Ok(()),
+        Some(true) => {
+            let Some((_, path)) = profile_targets(cfg).0.into_iter().find(|(a, _)| a == alias)
+            else {
+                return Ok(());
+            };
+            if shim_set_in(&path) {
+                return Ok(());
+            }
+            let cmd = shim_command_for_all(paths, bin);
+            let record = records_own(cfg, &path);
+            let outcome = install_into_with(paths, alias, &path, &cmd, record)?;
+            report(paths, &format!("profile \"{alias}\""), &path, &outcome);
+            ui::hint(
+                "you chose the mcc statusline in every profile ([statusline] all_profiles); undo with `mcc statusline uninstall`",
+            );
+            Ok(())
+        }
+        None => match ask_offer(paths, cfg, ask)? {
+            Some(yes) => answer_offer(paths, cfg, yes, bin),
+            None => Ok(()),
+        },
+    }
+}
+
+/// `mcc add ALIAS`'s call: [`after_add`] at the terminal (no one asked with
+/// `--yes`).
+pub(crate) fn offer_after_add(
+    paths: &Paths,
+    cfg: &mut Config,
+    alias: &str,
+    yes: bool,
+) -> Result<()> {
+    let ask: &mut dyn Ask = if yes {
+        &mut super::sync::Unattended
+    } else {
+        &mut super::sync::Terminal
+    };
+    after_add(paths, cfg, alias, ask, &shim_binary()?)
+}
+
+/// `mcc doctor`'s call, after its report: the offer at the terminal. Doctor
+/// holds no lock and writes nothing else; the lock is taken only once
+/// answered, never while the question is open.
+pub(crate) fn offer_from_doctor(paths: &Paths, cfg: &Config) -> Result<()> {
+    let Some(yes) = ask_offer(paths, cfg, &mut super::sync::Terminal)? else {
+        return Ok(());
+    };
+    let _lock = config::lock(paths)?;
+    let mut cfg = Config::load(&paths.config_file)?;
+    if cfg.statusline.all_profiles.is_some() {
+        // Answered by another mcc while the question was open.
+        return Ok(());
+    }
+    answer_offer(paths, &mut cfg, yes, &shim_binary()?)
 }
 
 fn report(paths: &Paths, who: &str, settings: &Path, outcome: &Installed) {
@@ -678,7 +938,7 @@ fn report(paths: &Paths, who: &str, settings: &Path, outcome: &Installed) {
     }
 }
 
-fn uninstall(paths: &Paths, cfg: &Config) -> Result<()> {
+fn uninstall(paths: &Paths, cfg: &mut Config) -> Result<()> {
     ui::header("Uninstall the mcc statusline");
     let default_record = read_record(paths, DEFAULT_PROFILE);
     let mut targets: Vec<(String, PathBuf, Option<PathBuf>)> = vec![(
@@ -805,6 +1065,12 @@ fn uninstall(paths: &Paths, cfg: &Config) -> Result<()> {
             ),
         );
     }
+    // Taken out by hand: neither offered again nor added to new profiles.
+    if let Err(e) = record_answer(paths, cfg, false) {
+        ui::warn(&format!(
+            "could not record the answer in [statusline]: {e:#}"
+        ));
+    }
     Ok(())
 }
 
@@ -902,6 +1168,214 @@ mod tests {
             assert_eq!(shell_words(&cmd)[0], bin);
             assert_eq!(cmd.ends_with("--prefix"), prefix);
         }
+    }
+
+    /// [`Ask`] with scripted answers, recording every prompt; asking past
+    /// the script fails the test.
+    struct Scripted(Vec<bool>, Vec<String>);
+
+    impl Ask for Scripted {
+        fn interactive(&self) -> bool {
+            true
+        }
+
+        fn confirm(&mut self, prompt: &str) -> Result<bool> {
+            self.1.push(prompt.to_string());
+            assert!(!self.0.is_empty(), "asked once too often: {prompt}");
+            Ok(self.0.remove(0))
+        }
+    }
+
+    const BIN: &str = "/usr/local/bin/mcc";
+
+    fn profile(dir: PathBuf) -> Profile {
+        Profile {
+            dir,
+            mode: "fresh".into(),
+            created_at: String::new(),
+            wrapper: None,
+            rc_file: None,
+            last_sync: None,
+            share_sessions: false,
+            share_note_acknowledged_at: None,
+            share_group: None,
+            share_cross_org_allowed_at: None,
+            label: None,
+            color: None,
+            account: None,
+            settings: None,
+            link: Vec::new(),
+            auto_sync: None,
+            auth: None,
+            api_budget_usd: None,
+        }
+    }
+
+    /// A temp home with the default profile and profile `work`, each with
+    /// a statusLine of its own; and one config dir mcc doesn't register.
+    fn home() -> (tempfile::TempDir, Paths, Config) {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::new(d.path().to_path_buf());
+        let mut cfg = Config::default();
+        for (name, dir) in [
+            (DEFAULT_PROFILE, paths.default_dir.clone()),
+            ("work", paths.profile_dir("work")),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(copy::SETTINGS_FILE),
+                json!({"statusLine": {"command": format!("echo {name}-own")}}).to_string(),
+            )
+            .unwrap();
+            if name != DEFAULT_PROFILE {
+                cfg.profiles.insert(name.into(), profile(dir));
+            }
+        }
+        cfg.save(&paths.config_file).unwrap();
+        (d, paths, cfg)
+    }
+
+    fn command_in(dir: &Path) -> String {
+        read_settings(&dir.join(copy::SETTINGS_FILE)).unwrap()["statusLine"]["command"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// AC of #154: a declined offer is recorded and never asked again, and
+    /// nothing is installed.
+    #[test]
+    fn a_declined_offer_is_not_asked_again() {
+        let (_d, paths, mut cfg) = home();
+        let mut ask = Scripted(vec![false], Vec::new());
+        let answer = ask_offer(&paths, &cfg, &mut ask).unwrap();
+        assert_eq!(answer, Some(false));
+        assert_eq!(ask.1.len(), 1);
+        assert!(
+            ask.1[0].starts_with("Install the mcc statusline in default, work?"),
+            "{:?}",
+            ask.1
+        );
+        answer_offer(&paths, &mut cfg, false, Path::new(BIN)).unwrap();
+        assert_eq!(command_in(&paths.default_dir), "echo default-own");
+        assert_eq!(command_in(&paths.profile_dir("work")), "echo work-own");
+
+        // Recorded in the file: a later run, with the config read afresh,
+        // doesn't ask (Scripted fails the test if it does).
+        let cfg = Config::load(&paths.config_file).unwrap();
+        assert_eq!(cfg.statusline.all_profiles, Some(false));
+        assert!(cfg.statusline.all_profiles_answered_at.is_some());
+        let mut ask = Scripted(Vec::new(), Vec::new());
+        assert_eq!(ask_offer(&paths, &cfg, &mut ask).unwrap(), None);
+        let mut cfg = cfg;
+        after_add(&paths, &mut cfg, "work", &mut ask, Path::new(BIN)).unwrap();
+        assert!(ask.1.is_empty());
+        assert_eq!(command_in(&paths.profile_dir("work")), "echo work-own");
+    }
+
+    /// A yes installs the shim in every profile, each keeping its own
+    /// statusLine to chain, and is not asked again either.
+    #[test]
+    fn an_accepted_offer_installs_everywhere_once() {
+        let (_d, paths, mut cfg) = home();
+        let mut ask = Scripted(vec![true], Vec::new());
+        let yes = ask_offer(&paths, &cfg, &mut ask).unwrap().unwrap();
+        answer_offer(&paths, &mut cfg, yes, Path::new(BIN)).unwrap();
+        let shim = shim_command(Path::new(BIN), false);
+        for (name, dir) in [
+            (DEFAULT_PROFILE, paths.default_dir.clone()),
+            ("work", paths.profile_dir("work")),
+        ] {
+            assert_eq!(command_in(&dir), shim);
+            let rec = read_record(&paths, name).unwrap();
+            assert_eq!(
+                rec.original,
+                Some(json!({"command": format!("echo {name}-own")}))
+            );
+        }
+        let cfg = Config::load(&paths.config_file).unwrap();
+        assert_eq!(cfg.statusline.all_profiles, Some(true));
+        let mut ask = Scripted(Vec::new(), Vec::new());
+        assert_eq!(ask_offer(&paths, &cfg, &mut ask).unwrap(), None);
+    }
+
+    /// Nothing is asked, and nothing recorded, with no one to ask (no
+    /// terminal, `--yes`); nor when the shim is everywhere already, or the
+    /// only profile left without it is an API-key one.
+    #[test]
+    fn no_offer_without_someone_to_ask_or_anything_missing() {
+        let (_d, paths, cfg) = home();
+        let before = std::fs::read_to_string(&paths.config_file).unwrap();
+        assert_eq!(
+            ask_offer(&paths, &cfg, &mut crate::commands::sync::Unattended).unwrap(),
+            None
+        );
+        let mut c = cfg.clone();
+        after_add(
+            &paths,
+            &mut c,
+            "work",
+            &mut crate::commands::sync::Unattended,
+            Path::new(BIN),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&paths.config_file).unwrap(), before);
+        assert_eq!(command_in(&paths.default_dir), "echo default-own");
+
+        let shim = shim_command(Path::new(BIN), true);
+        for dir in [paths.default_dir.clone(), paths.profile_dir("work")] {
+            install_into(&paths, "x", &dir.join(copy::SETTINGS_FILE), &shim).unwrap();
+        }
+        let mut cfg = cfg;
+        let api = paths.profile_dir("api");
+        std::fs::create_dir_all(&api).unwrap();
+        std::fs::write(
+            api.join(copy::SETTINGS_FILE),
+            json!({"apiKeyHelper": "echo k"}).to_string(),
+        )
+        .unwrap();
+        cfg.profiles.insert("api".into(), profile(api));
+        assert!(missing(&paths, &cfg).is_empty());
+        let mut ask = Scripted(Vec::new(), Vec::new());
+        assert_eq!(ask_offer(&paths, &cfg, &mut ask).unwrap(), None);
+    }
+
+    /// After a yes, a profile added later gets the default's shim (its
+    /// `--prefix` kept), wrapping the profile's own statusLine.
+    #[test]
+    fn after_add_with_a_yes_installs_in_the_new_profile() {
+        let (_d, paths, mut cfg) = home();
+        let shim = shim_command(Path::new(BIN), true);
+        install_into(
+            &paths,
+            DEFAULT_PROFILE,
+            &paths.default_dir.join(copy::SETTINGS_FILE),
+            &shim,
+        )
+        .unwrap();
+        cfg.statusline.all_profiles = Some(true);
+        let mut ask = Scripted(Vec::new(), Vec::new());
+        after_add(
+            &paths,
+            &mut cfg,
+            "work",
+            &mut ask,
+            Path::new("/elsewhere/mcc"),
+        )
+        .unwrap();
+        assert_eq!(command_in(&paths.profile_dir("work")), shim);
+        assert_eq!(
+            read_record(&paths, "work").unwrap().original,
+            Some(json!({"command": "echo work-own"}))
+        );
+        // Again: already there, nothing changes.
+        let text = std::fs::read_to_string(paths.profile_dir("work").join(copy::SETTINGS_FILE));
+        after_add(&paths, &mut cfg, "work", &mut ask, Path::new(BIN)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(paths.profile_dir("work").join(copy::SETTINGS_FILE)).unwrap(),
+            text.unwrap()
+        );
+        assert!(ask.1.is_empty());
     }
 
     #[test]
