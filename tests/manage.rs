@@ -3386,3 +3386,520 @@ fn a_profile_settings_link_to_the_default_is_replaced_without_its_account_keys()
     );
     assert!(sb.read("dotfiles/settings.json").contains(&key));
 }
+
+// ---- sync --with: two profiles with each other (#141) -------------------------
+
+/// Every path under `rel` (symlinks by target, never followed) with its
+/// content, for comparing a tree before and after.
+fn tree(sb: &Sandbox, rel: &str) -> std::collections::BTreeMap<String, String> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries {
+            let p = e.unwrap().path();
+            let key = p.strip_prefix(root).unwrap().display().to_string();
+            let meta = std::fs::symlink_metadata(&p).unwrap();
+            if meta.file_type().is_symlink() {
+                out.insert(
+                    key,
+                    format!("-> {}", std::fs::read_link(&p).unwrap().display()),
+                );
+            } else if meta.is_dir() {
+                out.insert(key, "dir".into());
+                walk(root, &p, out);
+            } else {
+                out.insert(
+                    key,
+                    String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into(),
+                );
+            }
+        }
+    }
+    let root = sb.path(rel);
+    let mut out = std::collections::BTreeMap::new();
+    if root.is_file() {
+        out.insert(String::new(), sb.read(rel));
+    } else {
+        walk(&root, &root, &mut out);
+    }
+    out
+}
+
+/// `a` and `b` cloned from the default, and `c`, a third profile.
+fn pair_sandbox() -> Sandbox {
+    let sb = Sandbox::new();
+    sb.seed_default();
+    for p in ["a", "b", "c"] {
+        with_profile(&sb, p, "--clone");
+    }
+    sb
+}
+
+fn pair_sync(sb: &Sandbox, extra: &[&str]) -> String {
+    let out = sb
+        .mcc()
+        .args(["sync", "a", "--with", "b"])
+        .args(extra)
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    String::from_utf8(out).unwrap()
+}
+
+/// A profile's sync record, without the pair records.
+fn default_record(sb: &Sandbox, p: &str) -> serde_json::Value {
+    let mut m = json(
+        sb.read(&format!(".mcc/profiles/{p}/.mcc-sync.json"))
+            .as_bytes(),
+    );
+    m.as_object_mut().unwrap().remove("pairs");
+    m
+}
+
+#[test]
+fn sync_with_copies_changes_both_ways_and_reports_each_profile() {
+    let sb = pair_sandbox();
+    // Cloned from one default, they differ only in their own paths
+    // (settings hooks, installed plugins): not a difference, nor a conflict.
+    let first = pair_sync(&sb, &[]);
+    assert!(
+        first.contains("\"a\" and \"b\" are already in sync"),
+        "{first}"
+    );
+    assert!(!first.contains("conflict"), "{first}");
+
+    sb.write(".mcc/profiles/a/skills/gamma/SKILL.md", "gamma from a");
+    sb.write(".mcc/profiles/a/CLAUDE.md", "# rules edited in a\n");
+    sb.write(".mcc/profiles/b/agents/mine.md", "agent from b");
+    sb.write(".mcc/profiles/b/commands/deploy.md", "deploy edited in b");
+    let mut s = json(sb.read(".mcc/profiles/a/settings.json").as_bytes());
+    s["env"] = serde_json::json!({"FROM_A": "1"});
+    sb.write(".mcc/profiles/a/settings.json", &s.to_string());
+    let mut s = json(sb.read(".mcc/profiles/b/settings.json").as_bytes());
+    s["outputStyle"] = serde_json::json!("terse");
+    sb.write(".mcc/profiles/b/settings.json", &s.to_string());
+    let mut state = json(sb.read(".mcc/profiles/b/.claude.json").as_bytes());
+    state["mcpServers"]["from-b"] = serde_json::json!({"command": "srv"});
+    sb.write(".mcc/profiles/b/.claude.json", &state.to_string());
+
+    let out = pair_sync(&sb, &[]);
+    // One section per profile, each listing what it got from the other.
+    let (into_a, into_b) = out
+        .split_once("Sync \"a\" → \"b\"")
+        .unwrap_or_else(|| panic!("no section for b: {out}"));
+    assert!(into_a.contains("Sync \"b\" → \"a\""), "{out}");
+    for line in [
+        "+ agents/mine.md",
+        "~ commands/deploy.md",
+        "+ MCP server \"from-b\"",
+        "settings.json outputStyle: basic · from \"b\" · synced",
+    ] {
+        assert!(into_a.contains(line), "{line} missing for a: {out}");
+    }
+    for line in [
+        "+ skills/gamma/SKILL.md",
+        "~ CLAUDE.md",
+        "settings.json env.FROM_A: basic · from \"a\" · synced",
+    ] {
+        assert!(into_b.contains(line), "{line} missing for b: {out}");
+    }
+    assert!(out.contains("\"a\" and \"b\" are now in sync"), "{out}");
+
+    assert_eq!(
+        sb.read(".mcc/profiles/b/skills/gamma/SKILL.md"),
+        "gamma from a"
+    );
+    assert_eq!(
+        sb.read(".mcc/profiles/b/CLAUDE.md"),
+        "# rules edited in a\n"
+    );
+    assert_eq!(sb.read(".mcc/profiles/a/agents/mine.md"), "agent from b");
+    assert_eq!(
+        sb.read(".mcc/profiles/a/commands/deploy.md"),
+        "deploy edited in b"
+    );
+    let a = json(sb.read(".mcc/profiles/a/settings.json").as_bytes());
+    let b = json(sb.read(".mcc/profiles/b/settings.json").as_bytes());
+    assert_eq!(a["outputStyle"], "terse");
+    assert_eq!(b["env"]["FROM_A"], "1");
+    // Each keeps its own paths.
+    let home = sb.home().display().to_string();
+    assert!(
+        a.to_string()
+            .contains(&format!("{home}/.mcc/profiles/a/hooks/notify.sh")),
+        "{a}"
+    );
+    assert!(
+        b.to_string()
+            .contains(&format!("{home}/.mcc/profiles/b/hooks/notify.sh")),
+        "{b}"
+    );
+    let state = json(sb.read(".mcc/profiles/a/.claude.json").as_bytes());
+    assert_eq!(state["mcpServers"]["from-b"]["command"], "srv");
+    assert!(sb.exists(".mcc/profiles/a/.mcc-backup"));
+
+    // A file one profile took from the other, then edited there, goes back
+    // the other way: not a conflict.
+    sb.write(".mcc/profiles/b/skills/gamma/SKILL.md", "gamma edited in b");
+    let out = pair_sync(&sb, &[]);
+    assert!(!out.contains("conflict"), "{out}");
+    assert_eq!(
+        sb.read(".mcc/profiles/a/skills/gamma/SKILL.md"),
+        "gamma edited in b"
+    );
+    let again = pair_sync(&sb, &[]);
+    assert!(again.contains("already in sync"), "{again}");
+}
+
+#[test]
+fn sync_with_keeps_conflicts_in_both_profiles() {
+    let sb = pair_sandbox();
+    // Before their first pair sync, a path they have differently is a
+    // conflict: neither is overwritten.
+    sb.write(".mcc/profiles/a/CLAUDE.md", "# a's rules\n");
+    sb.write(".mcc/profiles/b/CLAUDE.md", "# b's rules\n");
+    let out = pair_sync(&sb, &[]);
+    assert_eq!(
+        out.matches("! CLAUDE.md (conflict: changed in both profiles; kept in both)")
+            .count(),
+        2,
+        "{out}"
+    );
+    assert!(out.contains("except 1 conflict (kept in both)"), "{out}");
+    assert_eq!(sb.read(".mcc/profiles/a/CLAUDE.md"), "# a's rules\n");
+    assert_eq!(sb.read(".mcc/profiles/b/CLAUDE.md"), "# b's rules\n");
+
+    // Settled by hand, then changed in a only: copied to b.
+    sb.write(".mcc/profiles/b/CLAUDE.md", "# a's rules\n");
+    let out = pair_sync(&sb, &[]);
+    assert!(!out.contains("conflict"), "{out}");
+    sb.write(".mcc/profiles/a/CLAUDE.md", "# a's rules v2\n");
+    pair_sync(&sb, &[]);
+    assert_eq!(sb.read(".mcc/profiles/b/CLAUDE.md"), "# a's rules v2\n");
+
+    // Changed in both since: a conflict again, a settings key too.
+    sb.write(".mcc/profiles/a/CLAUDE.md", "# a v3\n");
+    sb.write(".mcc/profiles/b/CLAUDE.md", "# b v3\n");
+    for (p, model) in [("a", "sonnet"), ("b", "haiku")] {
+        let rel = format!(".mcc/profiles/{p}/settings.json");
+        let mut s = json(sb.read(&rel).as_bytes());
+        s["model"] = serde_json::json!(model);
+        sb.write(&rel, &s.to_string());
+    }
+    let out = pair_sync(&sb, &[]);
+    assert_eq!(out.matches("! CLAUDE.md (conflict").count(), 2, "{out}");
+    assert_eq!(
+        out.matches("! settings.json model (conflict").count(),
+        2,
+        "{out}"
+    );
+    assert_eq!(sb.read(".mcc/profiles/a/CLAUDE.md"), "# a v3\n");
+    assert_eq!(sb.read(".mcc/profiles/b/CLAUDE.md"), "# b v3\n");
+    assert_eq!(
+        json(sb.read(".mcc/profiles/a/settings.json").as_bytes())["model"],
+        "sonnet"
+    );
+    assert_eq!(
+        json(sb.read(".mcc/profiles/b/settings.json").as_bytes())["model"],
+        "haiku"
+    );
+}
+
+/// A shared secret reaches the other profile only once the user agrees at
+/// a terminal; never its value in the output.
+#[test]
+fn sync_with_holds_a_shared_secret_without_a_terminal() {
+    let sb = pair_sandbox();
+    pair_sync(&sb, &[]);
+    let mut s = json(sb.read(".mcc/profiles/a/settings.json").as_bytes());
+    s["env"] = serde_json::json!({"TAVILY_API_KEY": "tvly-secret-value"});
+    sb.write(".mcc/profiles/a/settings.json", &s.to_string());
+    let out = pair_sync(&sb, &[]);
+    assert!(
+        out.contains("env.TAVILY_API_KEY: shared secret · from \"a\" · skipped (a shared secret is only synced once you agree at a terminal)"),
+        "{out}"
+    );
+    assert!(!out.contains("tvly-secret-value"), "{out}");
+    let b = json(sb.read(".mcc/profiles/b/settings.json").as_bytes());
+    assert!(b.get("env").is_none(), "{b}");
+}
+
+#[test]
+fn sync_with_refuses_the_default_itself_and_other_flags() {
+    let sb = pair_sandbox();
+    for (args, msg) in [
+        (
+            vec!["sync", "a", "--with", "default"],
+            "the default profile can't be synced with --with",
+        ),
+        (
+            vec!["sync", "claude", "--with", "a"],
+            "the default profile can't be synced with --with",
+        ),
+        (
+            vec!["sync", "a", "--with", "a"],
+            "--with names \"a\" itself",
+        ),
+        (
+            vec!["sync", "a", "--with", "ghost"],
+            "no profile named \"ghost\"",
+        ),
+        (
+            vec!["sync", "--all", "--with", "b"],
+            "--with can't be used with --all",
+        ),
+        (
+            vec!["sync", "a", "--with", "b", "--force"],
+            "--with can't be used with --force",
+        ),
+        (
+            vec!["sync", "a", "--with", "b", "--prune"],
+            "--with can't be used with --prune",
+        ),
+    ] {
+        sb.mcc()
+            .args(&args)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(msg));
+    }
+    sb.mcc()
+        .args(["sync", "a", "--with", "default"])
+        .assert()
+        .stderr(predicate::str::contains(
+            "`mcc sync a` syncs \"a\" from the default",
+        ));
+}
+
+#[test]
+fn sync_with_dry_run_reports_and_writes_nothing() {
+    let sb = pair_sandbox();
+    sb.write(".mcc/profiles/a/skills/gamma/SKILL.md", "gamma");
+    sb.write(".mcc/profiles/b/agents/mine.md", "mine");
+    let (a, b) = (tree(&sb, ".mcc/profiles/a"), tree(&sb, ".mcc/profiles/b"));
+    let out = pair_sync(&sb, &["--dry-run"]);
+    assert!(out.contains("+ agents/mine.md"), "{out}");
+    assert!(out.contains("+ skills/gamma/SKILL.md"), "{out}");
+    assert!(
+        out.contains(
+            "dry run — 1 change(s) would be made in \"a\" and 1 in \"b\"; nothing was written"
+        ),
+        "{out}"
+    );
+    assert_eq!(tree(&sb, ".mcc/profiles/a"), a);
+    assert_eq!(tree(&sb, ".mcc/profiles/b"), b);
+}
+
+#[test]
+fn sync_with_changes_no_other_profile_nor_the_default() {
+    let sb = pair_sandbox();
+    pair_sync(&sb, &[]);
+    sb.write(".mcc/profiles/a/skills/gamma/SKILL.md", "gamma");
+    let mut s = json(sb.read(".mcc/profiles/a/settings.json").as_bytes());
+    s["model"] = serde_json::json!("sonnet");
+    sb.write(".mcc/profiles/a/settings.json", &s.to_string());
+    sb.write(".mcc/profiles/b/agents/mine.md", "mine");
+    let records = (default_record(&sb, "a"), default_record(&sb, "b"));
+    let before = [
+        ".claude",
+        ".claude.json",
+        ".mcc/profiles/c",
+        ".mcc/config.toml",
+    ]
+    .map(|r| tree(&sb, r));
+
+    pair_sync(&sb, &[]);
+    assert_eq!(sb.read(".mcc/profiles/b/skills/gamma/SKILL.md"), "gamma");
+    assert_eq!(
+        json(sb.read(".mcc/profiles/b/settings.json").as_bytes())["model"],
+        "sonnet"
+    );
+    let after = [
+        ".claude",
+        ".claude.json",
+        ".mcc/profiles/c",
+        ".mcc/config.toml",
+    ]
+    .map(|r| tree(&sb, r));
+    assert_eq!(
+        after, before,
+        "the default, c and config.toml (last_sync) are unchanged"
+    );
+    // The pair's own records are kept apart from what the default wrote.
+    assert_eq!(
+        (default_record(&sb, "a"), default_record(&sb, "b")),
+        records
+    );
+    let m = json(sb.read(".mcc/profiles/a/.mcc-sync.json").as_bytes());
+    assert!(m["pairs"]["b"]["files"].is_object(), "{m}");
+
+    // A sync from the default still compares b with what it wrote there
+    // (the pair's paths are b's own), and keeps the record of the pair.
+    sb.mcc()
+        .args(["sync", "b"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "skills:            1 only in profile (kept",
+        ));
+    let m = json(sb.read(".mcc/profiles/b/.mcc-sync.json").as_bytes());
+    assert!(m["pairs"]["a"].is_object(), "{m}");
+}
+
+#[test]
+fn sync_with_keeps_each_profiles_overlay_and_linked_items() {
+    let sb = pair_sandbox();
+    // a's overlay sets the model: its own, never b's.
+    sb.write(".mcc/profiles/a/settings.mcc.json", r#"{"model":"haiku"}"#);
+    sb.mcc().args(["sync", "a"]).assert().success();
+    assert_eq!(
+        json(sb.read(".mcc/profiles/a/settings.json").as_bytes())["model"],
+        "haiku"
+    );
+    // a links its skills to the default's: a pair sync must not write
+    // through the link into the default.
+    sb.mcc().args(["link", "a", "skills"]).assert().success();
+    sb.write(".mcc/profiles/b/skills/zeta/SKILL.md", "zeta");
+    let skills = tree(&sb, ".claude/skills");
+
+    let out = pair_sync(&sb, &[]);
+    assert!(!out.contains("conflict"), "{out}");
+    assert!(!out.contains("skills/zeta"), "{out}");
+    assert_eq!(
+        json(sb.read(".mcc/profiles/a/settings.json").as_bytes())["model"],
+        "haiku"
+    );
+    assert_eq!(
+        json(sb.read(".mcc/profiles/b/settings.json").as_bytes())["model"],
+        "opus"
+    );
+    assert_eq!(tree(&sb, ".claude/skills"), skills);
+    assert!(
+        std::fs::symlink_metadata(sb.path(".mcc/profiles/a/skills"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // Cloned profiles share the default's plugins: never synced either.
+    assert!(!out.contains("plugins/"), "{out}");
+}
+
+/// Two profiles never synced from the default: the pair sync records the
+/// pair only, so a sync from the default still warns before replacing.
+#[test]
+fn sync_with_fresh_profiles_leaves_them_unsynced_from_the_default() {
+    let sb = Sandbox::new();
+    sb.seed_default();
+    with_profile(&sb, "a", "--fresh");
+    with_profile(&sb, "b", "--fresh");
+    sb.write(".mcc/profiles/a/CLAUDE.md", "# a's rules\n");
+    let out = pair_sync(&sb, &[]);
+    assert!(out.contains("+ CLAUDE.md"), "{out}");
+    assert_eq!(sb.read(".mcc/profiles/b/CLAUDE.md"), "# a's rules\n");
+    let m = json(sb.read(".mcc/profiles/b/.mcc-sync.json").as_bytes());
+    assert_eq!(m["files"], serde_json::json!({}), "{m}");
+    assert!(m["pairs"]["a"]["files"]["CLAUDE.md"].is_string(), "{m}");
+    sb.mcc()
+        .args(["sync", "b", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("would be replaced"));
+}
+
+#[test]
+fn sync_with_rolls_back_both_profiles_when_one_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let sb = pair_sandbox();
+    pair_sync(&sb, &[]);
+    sb.write(".mcc/profiles/a/skills/gamma/SKILL.md", "gamma");
+    sb.write(".mcc/profiles/b/CLAUDE.md", "# b's rules\n");
+    sb.write(".mcc/profiles/b/agents/mine.md", "mine");
+    let mut s = json(sb.read(".mcc/profiles/b/settings.json").as_bytes());
+    s["model"] = serde_json::json!("sonnet");
+    sb.write(".mcc/profiles/b/settings.json", &s.to_string());
+    let (a, b) = (tree(&sb, ".mcc/profiles/a"), tree(&sb, ".mcc/profiles/b"));
+    // a is written first and succeeds; b's skills can't take the new skill.
+    let skills = sb.path(".mcc/profiles/b/skills");
+    std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let out = sb
+        .mcc()
+        .args(["sync", "a", "--with", "b"])
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    std::fs::set_permissions(&skills, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("both profiles were rolled back"), "{err}");
+    let strip = |t: std::collections::BTreeMap<String, String>| -> std::collections::BTreeMap<String, String> {
+        t.into_iter().filter(|(k, _)| !k.starts_with(".mcc-backup")).collect()
+    };
+    assert_eq!(
+        strip(tree(&sb, ".mcc/profiles/a")),
+        strip(a),
+        "a is as it was"
+    );
+    assert_eq!(
+        strip(tree(&sb, ".mcc/profiles/b")),
+        strip(b),
+        "b is as it was"
+    );
+
+    // Nothing was recorded: the next run does it all.
+    let out = pair_sync(&sb, &[]);
+    assert!(out.contains("now in sync"), "{out}");
+    assert_eq!(sb.read(".mcc/profiles/a/CLAUDE.md"), "# b's rules\n");
+    assert_eq!(sb.read(".mcc/profiles/a/agents/mine.md"), "mine");
+    assert_eq!(sb.read(".mcc/profiles/b/skills/gamma/SKILL.md"), "gamma");
+}
+
+/// Both records say a path is as the pair wrote it, yet the two profiles
+/// have it differently (records out of step): each would take the other's,
+/// so neither does; it is a conflict in both.
+#[test]
+fn sync_with_never_lets_one_side_win_when_both_would_write() {
+    use sha2::{Digest, Sha256};
+    let sb = pair_sandbox();
+    pair_sync(&sb, &[]);
+    sb.write(".mcc/profiles/a/CLAUDE.md", "# a's\n");
+    sb.write(".mcc/profiles/b/CLAUDE.md", "# b's\n");
+    let hash = |kind: &str, text: &str| {
+        format!(
+            "{:x}",
+            Sha256::new()
+                .chain_update(kind)
+                .chain_update(text)
+                .finalize()
+        )
+    };
+    for (p, peer, text) in [("a", "b", "# a's\n"), ("b", "a", "# b's\n")] {
+        let state = format!(".mcc/profiles/{p}/.claude.json");
+        let mut s = json(sb.read(&state).as_bytes());
+        s["mcpServers"]["srv"] = serde_json::json!({"command": p});
+        sb.write(&state, &s.to_string());
+        let rel = format!(".mcc/profiles/{p}/.mcc-sync.json");
+        let mut m = json(sb.read(&rel).as_bytes());
+        m["pairs"][peer]["files"]["CLAUDE.md"] = serde_json::json!(hash("file\0", text));
+        m["pairs"][peer]["mcp"]["srv"] =
+            serde_json::json!(hash("json\0", &format!(r#"{{"command":"{p}"}}"#)));
+        sb.write(&rel, &m.to_string());
+    }
+    let out = pair_sync(&sb, &[]);
+    assert_eq!(out.matches("! CLAUDE.md (conflict").count(), 2, "{out}");
+    assert_eq!(
+        out.matches("! MCP server \"srv\" (conflict").count(),
+        2,
+        "{out}"
+    );
+    let state = json(sb.read(".mcc/profiles/a/.claude.json").as_bytes());
+    assert_eq!(state["mcpServers"]["srv"]["command"], "a");
+    assert_eq!(sb.read(".mcc/profiles/a/CLAUDE.md"), "# a's\n");
+    assert_eq!(sb.read(".mcc/profiles/b/CLAUDE.md"), "# b's\n");
+}

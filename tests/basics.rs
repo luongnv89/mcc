@@ -245,3 +245,17 @@ fn no_color_also_disables_clap_colors() {
         .clone();
     assert!(!String::from_utf8(help).unwrap().contains('\x1b'));
 }
+
+/// `mcc sync --with` (#141) is in the help, with an example.
+#[test]
+fn sync_help_lists_with() {
+    Sandbox::new()
+        .mcc()
+        .args(["sync", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--with <PEER>"))
+        .stdout(predicate::str::contains(
+            "mcc sync work --with lab --dry-run",
+        ));
+}
