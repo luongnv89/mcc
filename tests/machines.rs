@@ -371,7 +371,7 @@ fn a_local_logout_keeps_its_reason_beside_borrowed_numbers() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "'default' is signed out on this machine (not logged in) — run `mcc login default` to sign in again",
+            "'default' failed its last lookup on this machine (not logged in) — run `mcc login default` to sign in again",
         ));
 
     // Signed in again here: the next live lookup clears it.
@@ -382,6 +382,32 @@ fn a_local_logout_keeps_its_reason_beside_borrowed_numbers() {
     let v = json(stdout_of(local.mcc().args(["usage", "--json-v2"])).as_bytes());
     let here = by_name(rows(&v), "default");
     assert!(here.get("local_reason").is_none(), "{here}");
+}
+
+#[test]
+fn an_idle_token_is_no_local_logout_without_all() {
+    // #148: with the live lookup on, an access token past its expiry is
+    // only idle until --all has Claude Code refresh it: borrowing lab's
+    // numbers for it says nothing of a logout.
+    let local = machine(Some(("dan@example.com", "tok-dan-local")), &[]);
+    local.seed_oauth(".claude", "tok-dan-local", now_ms() - HOUR_MS);
+    common::enable_live_usage(&local);
+    let lab = machine(Some(("dan@example.com", "tok-dan-lab")), &[]);
+    seed_usage_cache(&lab, "default", None, Some((70.0, 86400)), 60);
+    local.add_machine("lab", "lab-host", Some(&lab), None);
+    let stub = stub(&[]);
+
+    let v = v2(&local, &stub, &[]);
+    let here = by_name(rows(&v), "default");
+    assert_eq!(weekly(here), 70.0);
+    assert!(here.get("local_reason").is_none(), "{here}");
+    local
+        .mcc()
+        .env("MCC_USAGE_URL", &stub.url)
+        .args(["usage", "--remote"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("failed its last lookup").not());
 }
 
 #[test]

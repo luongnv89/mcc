@@ -37,7 +37,8 @@
 //! expiry. The macOS Keychain is consulted for them only where the token
 //! lookup may already read it (`[usage] live = true`, `mcc usage --all`) or
 //! when the user asks for it (`mcc login`); `MCC_NO_USAGE` turns the read
-//! off. mcc still never sends or refreshes a token itself: `mcc login
+//! off. What such a read found is saved for plain `mcc usage`, which never
+//! runs `security` (#148, [`save_keychain_read`]). mcc still never sends or refreshes a token itself: `mcc login
 //! --refresh-only` and `mcc usage --all` ask Claude Code to do it.
 
 use std::fmt;
@@ -593,7 +594,8 @@ pub enum DeadlineSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownDeadline {
     /// No credentials where mcc looked (logged out, an API-key login, or a
-    /// Keychain-only login while the Keychain was not consulted).
+    /// Keychain-only login while the Keychain was not consulted and no
+    /// deadline of it was saved).
     NoCredentials,
     /// Credentials without a `refreshTokenExpiresAt` (older Claude Code).
     NotRecorded,
@@ -941,10 +943,11 @@ pub fn save_keychain_read(
     write_saved(paths, name, &saved);
 }
 
-/// Keep how this machine's live lookup of each target went (#148): a
-/// login reason ([`Reason::is_login`]) is saved as its local failure, at
-/// `at`, and numbers clear it; any other outcome (the network, a rate
-/// limit) leaves it. API-key profiles have no login to fail.
+/// Keep how this machine's `mcc usage --all` lookup of each target went,
+/// after any token refresh (#148): a login reason ([`Reason::is_login`])
+/// is saved as its local failure, at `at`, and numbers clear it; any other
+/// outcome (the network, a rate limit) leaves it. API-key profiles have no
+/// login to fail.
 pub fn record_live_outcomes(paths: &Paths, targets: &[Target], all: &[Usage], at: DateTime<Utc>) {
     for (t, u) in targets.iter().zip(all) {
         if t.api_key {

@@ -161,11 +161,11 @@ struct Entry {
     /// of the JSON for every other row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auth: Option<AuthKind>,
-    /// This machine's last live lookup of the profile failed for want of
-    /// a login (`not_logged_in`, `token_expired`, `unauthorized`), though
-    /// its row may show numbers cached earlier or from another machine
-    /// (#148). Left out of the JSON otherwise; another machine's rows keep
-    /// what that machine sent.
+    /// This machine's last `--all` lookup of the profile failed for want of
+    /// a login (`not_logged_in`, `token_expired`, `unauthorized`), while
+    /// its row shows numbers cached earlier or from another machine (#148).
+    /// Left out of the JSON otherwise; another machine's rows keep what
+    /// that machine sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_reason: Option<Reason>,
     #[serde(skip)]
@@ -430,7 +430,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
             // So the machine reading this one can tell which numbers are newer.
             usage::stamp_live(&mut found, Utc::now());
         }
-        if live {
+        if args.all {
             usage::record_live_outcomes(paths, &targets, &found, Utc::now());
         }
         for (e, u) in entries.iter_mut().zip(found) {
@@ -871,7 +871,6 @@ fn lookup_with_machines(
         let mut found = usage::lookup(paths, &targets, cfg.usage.live);
         if cfg.usage.live {
             usage::stamp_live(&mut found, Utc::now());
-            usage::record_live_outcomes(paths, &targets, &found, Utc::now());
         }
         for (e, u) in entries.iter_mut().zip(found) {
             e.usage = u;
@@ -892,7 +891,7 @@ fn lookup_with_machines(
         .iter()
         .filter_map(|e| machines::own_time(&e.usage))
         .max();
-    merge_accounts(paths, entries, &mut views);
+    merge_accounts(paths, entries, &mut views, args.all);
     (views, local_updated, interrupted)
 }
 
@@ -911,8 +910,16 @@ fn mark_local_failures(paths: &Paths, entries: &mut [Entry]) {
 /// numbers (AC5 of #130) and the other machines it is on (`also_on`);
 /// this machine's profiles also save those numbers to their cache when
 /// they are newer than what it holds, so `mcc list`, `mcc run` and the
-/// status line show them too.
-fn merge_accounts(paths: &Paths, entries: &mut [Entry], views: &mut [MachineView]) {
+/// status line show them too. A row of this machine whose own lookup
+/// failed for want of a login keeps that reason beside the numbers it
+/// borrows (#148); an expired token only after `--all` (`refreshed`) had
+/// Claude Code try to refresh it.
+fn merge_accounts(
+    paths: &Paths,
+    entries: &mut [Entry],
+    views: &mut [MachineView],
+    refreshed: bool,
+) {
     let rows = || {
         entries
             .iter()
@@ -966,11 +973,11 @@ fn merge_accounts(paths: &Paths, entries: &mut [Entry], views: &mut [MachineView
                 .cloned()
                 .collect(),
         );
-        // This machine's login failure stays visible beside numbers it
-        // borrows (#148); another machine's rows keep what it sent.
-        if machine == LOCAL_MACHINE && e.usage.reason.is_some_and(Reason::is_login) {
-            e.local_reason = e.usage.reason;
-        }
+        let failed_here = e
+            .usage
+            .reason
+            .filter(|r| machine == LOCAL_MACHINE && r.is_login())
+            .filter(|r| refreshed || *r != Reason::TokenExpired);
         if let Some(b) = best.get(id) {
             let own = machines::time_of(&e.usage);
             let newer = machines::time_of(b);
@@ -981,6 +988,9 @@ fn merge_accounts(paths: &Paths, entries: &mut [Entry], views: &mut [MachineView
                 if machine == LOCAL_MACHINE {
                     let from_here = b.own_updated_at.is_none() && here.get(id) == newer.as_ref();
                     u.own_updated_at = (!from_here).then(|| machines::own_time(&e.usage));
+                }
+                if failed_here.is_some() {
+                    e.local_reason = failed_here;
                 }
                 e.usage = u;
             }
@@ -1104,18 +1114,18 @@ fn by_key<T>(a: Option<T>, b: Option<T>, cmp: impl FnOnce(&T, &T) -> Ordering) -
 
 /// One warning per profile whose login runs out within `window_days` (or
 /// has run out), naming it and how to renew it; none for the others. Then
-/// one per profile signed out on this machine though its row shows
-/// numbers (#148).
+/// one per profile whose login failed here though its row shows numbers
+/// (#148).
 fn login_warnings(entries: &[Entry], now: DateTime<Utc>, window_days: u32) -> Vec<String> {
     let signed_out = entries.iter().filter_map(|e| {
         let why = match e.local_reason? {
-            Reason::TokenExpired => "its token expired",
+            Reason::TokenExpired => "its token expired and wasn't refreshed",
             Reason::Unauthorized => "the usage API refused its login",
             _ => "not logged in",
         };
         let name = &e.name;
         Some(format!(
-            "'{name}' is signed out on this machine ({why}) — run `mcc login {name}` to sign in again"
+            "'{name}' failed its last lookup on this machine ({why}) — run `mcc login {name}` to sign in again"
         ))
     });
     entries
