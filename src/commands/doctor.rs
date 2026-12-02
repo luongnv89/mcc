@@ -148,7 +148,9 @@ pub fn run(paths: &Paths, cfg: &Config, args: &DoctorArgs) -> Result<()> {
         if args.profile.is_none()
             && let Err(e) = statusline::offer_from_doctor(paths, cfg)
         {
-            ui::warn(&format!("mcc statusline: {e:#}"));
+            ui::warn(&format!(
+                "mcc statusline: {e:#} — run `mcc statusline install --all-profiles` to retry"
+            ));
         }
     }
     let count = |l: Level| findings.iter().filter(|f| f.status == l).count();
