@@ -41,6 +41,11 @@ pub struct Config {
     /// while it has its defaults.
     #[serde(default, skip_serializing_if = "LaunchConfig::is_default")]
     pub launch: LaunchConfig,
+    /// `[statusline]`: the answer to the offer to install the `mcc
+    /// statusline` shim in every profile (#154). Left out of the file until
+    /// it is answered.
+    #[serde(default, skip_serializing_if = "StatuslineConfig::is_default")]
+    pub statusline: StatuslineConfig,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
     /// Project directory (absolute, symlinks resolved) → the profile `mcc run`
@@ -71,6 +76,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "usage",
     "privacy",
     "launch",
+    "statusline",
     "profiles",
     "projects",
     "machines",
@@ -193,6 +199,26 @@ pub struct LaunchConfig {
 }
 
 impl LaunchConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StatuslineConfig {
+    /// The answer to "install the mcc statusline in every profile?", asked
+    /// once by `mcc doctor` or `mcc add` at a terminal: `true` (also set by
+    /// `mcc statusline install --all-profiles`) or `false` (also set by
+    /// `mcc statusline uninstall`). Answered, it is never asked again.
+    /// Unset until then: a run with no one to ask records nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_profiles: Option<bool>,
+    /// When `all_profiles` was answered (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_profiles_answered_at: Option<String>,
+}
+
+impl StatuslineConfig {
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -1106,9 +1132,12 @@ mod tests {
             },
         );
         cfg.privacy.show_email = Some(true);
+        cfg.statusline.all_profiles = Some(false);
+        cfg.statusline.all_profiles_answered_at = Some("2026-12-02T10:00:00+01:00".into());
         cfg.save(&path).unwrap();
         let back = Config::load(&path).unwrap();
         assert!(back.unknown_keys.is_empty(), "{:?}", back.unknown_keys);
+        assert_eq!(back.statusline, cfg.statusline);
         for key in toml::from_str::<toml::Table>(&std::fs::read_to_string(&path).unwrap())
             .unwrap()
             .keys()

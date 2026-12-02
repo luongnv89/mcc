@@ -1,7 +1,10 @@
 //! `mcc doctor` — check every profile's setup and print a fix for each problem.
 //!
 //! Read-only: doctor never writes `~/.mcc/config.toml` (not even the first-run
-//! setup), never takes the config lock, and changes no file. Every finding
+//! setup), never takes the config lock, and changes no file. The one
+//! exception is the one-time offer to install the `mcc statusline` in every
+//! profile (#154), made after the report at a terminal only: once answered,
+//! it takes the lock to record the answer (and, on yes, installs). Every finding
 //! has a stable check id, a status and, for warnings and problems, a fix: a
 //! command to run or, where no command does it, what to change by hand.
 //!
@@ -142,6 +145,11 @@ pub fn run(paths: &Paths, cfg: &Config, args: &DoctorArgs) -> Result<()> {
         )?;
     } else {
         print(paths, &findings);
+        if args.profile.is_none()
+            && let Err(e) = statusline::offer_from_doctor(paths, cfg)
+        {
+            ui::warn(&format!("mcc statusline: {e:#}"));
+        }
     }
     let count = |l: Level| findings.iter().filter(|f| f.status == l).count();
     let (problems, warnings) = (count(Level::Problem), count(Level::Warn));
