@@ -339,6 +339,52 @@ fn an_account_signed_out_here_is_looked_up_where_its_login_still_works() {
 }
 
 #[test]
+fn a_local_logout_keeps_its_reason_beside_borrowed_numbers() {
+    // #148: dan's login is gone here (no credentials left), while lab has
+    // its numbers from a minute ago. They are shown, but this machine's
+    // own failure stays visible beside them.
+    let local = machine(Some(("dan@example.com", "tok-dan-local")), &[]);
+    std::fs::remove_file(local.path(".claude/.credentials.json")).unwrap();
+    let lab = machine(Some(("dan@example.com", "tok-dan-lab")), &[]);
+    seed_usage_cache(&lab, "default", None, Some((70.0, 86400)), 60);
+    local.add_machine("lab", "lab-host", Some(&lab), None);
+    let stub = stub(&[]);
+
+    let v = v2(&local, &stub, &["--all"]);
+    let here = by_name(rows(&v), "default");
+    assert_eq!(here["usage"]["status"], "ok", "{here}");
+    assert_eq!(weekly(here), 70.0);
+    assert_eq!(here["local_reason"], "not_logged_in", "{here}");
+    // lab's own row says nothing of this machine's login.
+    let there = by_name(rows(machine_of(&v, "lab")), "default");
+    assert!(there.get("local_reason").is_none(), "{there}");
+
+    // The cached read status lines and panels poll keeps it too, and the
+    // table says how to sign in again.
+    let v = json(stdout_of(local.mcc().args(["usage", "--json-v2"])).as_bytes());
+    let here = by_name(rows(&v), "default");
+    assert_eq!(here["usage"]["status"], "ok", "{here}");
+    assert_eq!(here["local_reason"], "not_logged_in", "{here}");
+    local
+        .mcc()
+        .arg("usage")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "'default' is signed out on this machine (not logged in) — run `mcc login default` to sign in again",
+        ));
+
+    // Signed in again here: the next live lookup clears it.
+    local.seed_oauth(".claude", "tok-dan-local", now_ms() + HOUR_MS);
+    let v = v2(&local, &stub, &["--all"]);
+    let here = by_name(rows(&v), "default");
+    assert!(here.get("local_reason").is_none(), "{here}");
+    let v = json(stdout_of(local.mcc().args(["usage", "--json-v2"])).as_bytes());
+    let here = by_name(rows(&v), "default");
+    assert!(here.get("local_reason").is_none(), "{here}");
+}
+
+#[test]
 fn every_row_of_an_account_shows_its_newest_numbers() {
     // AC5: ann's newest numbers are lab's, a minute old; they replace the
     // older ones here and on box, and land in this machine's cache, so
