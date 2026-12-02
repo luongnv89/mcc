@@ -37,7 +37,8 @@
 //! expiry. The macOS Keychain is consulted for them only where the token
 //! lookup may already read it (`[usage] live = true`, `mcc usage --all`) or
 //! when the user asks for it (`mcc login`); `MCC_NO_USAGE` turns the read
-//! off. mcc still never sends or refreshes a token itself: `mcc login
+//! off. What such a read found is saved for plain `mcc usage`, which never
+//! runs `security` (#148, [`save_keychain_read`]). mcc still never sends or refreshes a token itself: `mcc login
 //! --refresh-only` and `mcc usage --all` ask Claude Code to do it.
 
 use std::fmt;
@@ -146,6 +147,15 @@ impl Reason {
             Reason::DecodeFailed => "decode_failed",
             Reason::MissingQuota => "missing_quota",
         }
+    }
+
+    /// A login that doesn't work (#148): what `mcc login` fixes, not the
+    /// network or the usage API.
+    pub fn is_login(self) -> bool {
+        matches!(
+            self,
+            Reason::NotLoggedIn | Reason::TokenExpired | Reason::Unauthorized
+        )
     }
 
     /// Human-readable explanation for `mcc list --long` and `mcc usage`.
@@ -418,23 +428,52 @@ pub fn keychain_service(config_dir: &Path, is_default: bool) -> String {
     format!("{KEYCHAIN_SERVICE}-{hex}")
 }
 
-/// The keychain secret for `service`, via `MCC_SECURITY_BIN` or (macOS only)
+/// What a Keychain lookup found.
+enum KeychainItem {
+    Found(Vec<u8>),
+    /// `security` says there is no such item.
+    NotFound,
+    /// No `security` here, no account name, or `security` failed (a
+    /// locked Keychain, say): nothing is known of the item.
+    Failed,
+}
+
+/// `security`'s exit code for an item that is not in the Keychain.
+const SECURITY_NOT_FOUND: i32 = 44;
+
+/// The keychain item for `service`, via `MCC_SECURITY_BIN` or (macOS only)
 /// `/usr/bin/security`. Output is captured, never inherited.
-fn keychain_secret(service: &str) -> Option<Vec<u8>> {
+fn keychain_item(service: &str) -> KeychainItem {
     let bin = match std::env::var_os("MCC_SECURITY_BIN").filter(|v| !v.is_empty()) {
         Some(b) => PathBuf::from(b),
         None if cfg!(target_os = "macos") => PathBuf::from("/usr/bin/security"),
-        None => return None,
+        None => return KeychainItem::Failed,
     };
-    let account = account_name(std::env::var("USER").ok())?;
-    let out = Command::new(bin)
+    let Some(account) = account_name(std::env::var("USER").ok()) else {
+        return KeychainItem::Failed;
+    };
+    let Ok(out) = Command::new(bin)
         .args(["find-generic-password", "-s", service, "-a", &account, "-w"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .ok()?;
-    out.status.success().then_some(out.stdout)
+    else {
+        return KeychainItem::Failed;
+    };
+    match out.status.code() {
+        Some(0) => KeychainItem::Found(out.stdout),
+        Some(SECURITY_NOT_FOUND) => KeychainItem::NotFound,
+        _ => KeychainItem::Failed,
+    }
+}
+
+/// The keychain secret for `service` ([`keychain_item`]), when found.
+fn keychain_secret(service: &str) -> Option<Vec<u8>> {
+    match keychain_item(service) {
+        KeychainItem::Found(bytes) => Some(bytes),
+        KeychainItem::NotFound | KeychainItem::Failed => None,
+    }
 }
 
 /// The Keychain account Claude Code stores its login under: the login name.
@@ -555,7 +594,8 @@ pub enum DeadlineSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownDeadline {
     /// No credentials where mcc looked (logged out, an API-key login, or a
-    /// Keychain-only login while the Keychain was not consulted).
+    /// Keychain-only login while the Keychain was not consulted and no
+    /// deadline of it was saved).
     NoCredentials,
     /// Credentials without a `refreshTokenExpiresAt` (older Claude Code).
     NotRecorded,
@@ -599,6 +639,20 @@ pub struct LoginTimes {
     /// The access token's `expiresAt`, the latest of the sources read; only
     /// read with [`AccessExpiry::Read`], `None` otherwise.
     pub access_expires_at: Option<DateTime<Utc>>,
+    /// What the Keychain item alone said, for [`save_keychain_read`].
+    pub keychain: KeychainRead,
+}
+
+/// What a read of a profile's Keychain item said of its login deadline
+/// (#148), whatever the credentials file says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeychainRead {
+    /// Not read, or `security` failed: nothing is known.
+    Unknown,
+    /// The item's deadline.
+    Deadline(DateTime<Utc>),
+    /// No item, or one without a deadline mcc can read.
+    Absent,
 }
 
 /// Whether a read also binds the access token's `expiresAt`. `mcc usage`
@@ -686,20 +740,33 @@ fn parse_times(bytes: &[u8], access: AccessExpiry) -> SourceTimes {
 
 /// A profile's login timestamps from its credentials file and, with
 /// `allow_keychain`, its Keychain item (looked up through `keychain`, so
-/// tests never reach the real one). The newest known deadline wins.
+/// tests never reach the real one); without it, the Keychain deadline an
+/// earlier read saved (`saved`, #148). The newest known deadline wins.
 fn find_times(
     config_dir: &Path,
     is_default: bool,
     allow_keychain: bool,
+    saved: Option<DateTime<Utc>>,
     access: AccessExpiry,
-    keychain: impl Fn(&str) -> Option<Vec<u8>>,
+    keychain: impl Fn(&str) -> KeychainItem,
 ) -> LoginTimes {
     let mut sources: Vec<(DeadlineSource, SourceTimes)> = Vec::new();
     if let Ok(bytes) = std::fs::read(config_dir.join(".credentials.json")) {
         sources.push((DeadlineSource::CredentialsFile, parse_times(&bytes, access)));
     }
-    if allow_keychain && let Some(bytes) = keychain(&keychain_service(config_dir, is_default)) {
-        sources.push((DeadlineSource::Keychain, parse_times(&bytes, access)));
+    let mut read = KeychainRead::Unknown;
+    if allow_keychain {
+        match keychain(&keychain_service(config_dir, is_default)) {
+            KeychainItem::Found(bytes) => {
+                let times = parse_times(&bytes, access);
+                read = times.0.map_or(KeychainRead::Absent, KeychainRead::Deadline);
+                sources.push((DeadlineSource::Keychain, times));
+            }
+            KeychainItem::NotFound => read = KeychainRead::Absent,
+            KeychainItem::Failed => {}
+        }
+    } else if let Some(at) = saved {
+        sources.push((DeadlineSource::Keychain, (Ok(at), None)));
     }
     let known = sources
         .iter()
@@ -725,26 +792,42 @@ fn find_times(
     LoginTimes {
         deadline,
         access_expires_at: sources.iter().filter_map(|(_, (_, a))| *a).max(),
+        keychain: read,
     }
 }
 
-/// A profile's login deadline (see [`find_times`]), with the real Keychain
-/// when `allow_keychain`: what `mcc usage` reads, so never the access
-/// token's expiry. `MCC_NO_USAGE` reads nothing: the deadline is
+/// Profile `name`'s login deadline (see [`find_times`]), with the real
+/// Keychain when `allow_keychain`, else the Keychain deadline a live read
+/// saved ([`save_keychain_read`]), so the cached read never runs
+/// `security`: what `mcc usage` reads, so never the access token's
+/// expiry. `MCC_NO_USAGE` reads nothing: the deadline is
 /// [`UnknownDeadline::Disabled`].
-pub fn login_times(config_dir: &Path, is_default: bool, allow_keychain: bool) -> LoginTimes {
+pub fn login_times(
+    paths: &Paths,
+    name: &str,
+    config_dir: &Path,
+    is_default: bool,
+    allow_keychain: bool,
+) -> LoginTimes {
     if disabled_by_env() {
         return LoginTimes {
             deadline: LoginDeadline::Unknown(UnknownDeadline::Disabled),
             access_expires_at: None,
+            keychain: KeychainRead::Unknown,
         };
     }
+    let saved = if allow_keychain {
+        None
+    } else {
+        saved_deadline(&read_saved(paths, name), config_dir, is_default)
+    };
     find_times(
         config_dir,
         is_default,
         allow_keychain,
+        saved,
         AccessExpiry::Skip,
-        keychain_secret,
+        keychain_item,
     )
 }
 
@@ -753,7 +836,166 @@ pub fn login_times(config_dir: &Path, is_default: bool, allow_keychain: bool) ->
 /// `MCC_NO_USAGE` says; the access token's expiry too only with
 /// [`AccessExpiry::Read`].
 pub fn read_login_times(config_dir: &Path, is_default: bool, access: AccessExpiry) -> LoginTimes {
-    find_times(config_dir, is_default, true, access, keychain_secret)
+    find_times(config_dir, is_default, true, None, access, keychain_item)
+}
+
+/// A profile's login as this machine last saw it (#148), in
+/// `~/.mcc/state/<name>/login.json`: apart from `usage.json`, which the
+/// status line rewrites whole.
+pub const LOGIN_FILE: &str = "login.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedLogin {
+    /// The Keychain item's deadline, as the last read of it found it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keychain: Option<SavedDeadline>,
+    /// This machine's last live lookup failed for want of a login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_failure: Option<LocalFailure>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedDeadline {
+    /// The Keychain service it was read from: a profile whose config dir
+    /// changed has another item, and ignores this one.
+    service: String,
+    #[serde(serialize_with = "ser_time", deserialize_with = "de_time", default)]
+    at: Option<DateTime<Utc>>,
+    /// When it was read.
+    #[serde(serialize_with = "ser_time", deserialize_with = "de_time", default)]
+    read_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LocalFailure {
+    reason: Reason,
+    #[serde(serialize_with = "ser_time", deserialize_with = "de_time", default)]
+    at: Option<DateTime<Utc>>,
+}
+
+/// `name`'s [`LOGIN_FILE`]: empty when there is none, or it can't be read.
+fn read_saved(paths: &Paths, name: &str) -> SavedLogin {
+    std::fs::read(paths.profile_state_dir(name).join(LOGIN_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Write `name`'s [`LOGIN_FILE`], or remove it when nothing is left in
+/// it. Best effort: a failure is logged.
+fn write_saved(paths: &Paths, name: &str, saved: &SavedLogin) {
+    let path = paths.profile_state_dir(name).join(LOGIN_FILE);
+    let written = if saved.keychain.is_none() && saved.local_failure.is_none() {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    } else {
+        serde_json::to_value(saved)
+            .map_err(anyhow::Error::from)
+            .and_then(|v| crate::commands::statusline::write_json(&path, &v))
+    };
+    if let Err(e) = written {
+        crate::log::write(
+            "WARN",
+            &format!("login {name}: {LOGIN_FILE} not saved: {e:#}"),
+        );
+    }
+}
+
+/// The saved Keychain deadline, when it was read from this config dir's
+/// item.
+fn saved_deadline(
+    saved: &SavedLogin,
+    config_dir: &Path,
+    is_default: bool,
+) -> Option<DateTime<Utc>> {
+    let k = saved.keychain.as_ref()?;
+    (k.service == keychain_service(config_dir, is_default))
+        .then_some(k.at)
+        .flatten()
+}
+
+/// Save what a read of `name`'s Keychain item found (#148), for plain
+/// `mcc usage`, which never reads the Keychain: the item's own deadline
+/// replaces the saved one, even an earlier one (the item is what Claude
+/// Code uses); an item gone, or without a deadline, removes it; a read
+/// that failed leaves it.
+pub fn save_keychain_read(
+    paths: &Paths,
+    name: &str,
+    config_dir: &Path,
+    is_default: bool,
+    read: KeychainRead,
+    now: DateTime<Utc>,
+) {
+    let mut saved = read_saved(paths, name);
+    saved.keychain = match read {
+        KeychainRead::Unknown => return,
+        KeychainRead::Absent if saved.keychain.is_none() => return,
+        KeychainRead::Absent => None,
+        KeychainRead::Deadline(at) => Some(SavedDeadline {
+            service: keychain_service(config_dir, is_default),
+            at: Some(at),
+            read_at: Some(now),
+        }),
+    };
+    write_saved(paths, name, &saved);
+}
+
+/// Keep how this machine's `mcc usage --all` lookup of each target went,
+/// after any token refresh (#148): a login reason ([`Reason::is_login`])
+/// is saved as its local failure, at `at`, and numbers clear it; any other
+/// outcome (the network, a rate limit) leaves it. API-key profiles have no
+/// login to fail.
+pub fn record_live_outcomes(paths: &Paths, targets: &[Target], all: &[Usage], at: DateTime<Utc>) {
+    for (t, u) in targets.iter().zip(all) {
+        if t.api_key {
+            continue;
+        }
+        let failure = match (u.status, u.reason) {
+            (Status::Unavailable, Some(reason)) if reason.is_login() => Some(LocalFailure {
+                reason,
+                at: Some(at),
+            }),
+            (Status::Ok, _) => None,
+            _ => continue,
+        };
+        let mut saved = read_saved(paths, &t.name);
+        if failure.is_none() && saved.local_failure.is_none() {
+            continue;
+        }
+        saved.local_failure = failure;
+        write_saved(paths, &t.name, &saved);
+    }
+}
+
+/// Clear `name`'s local failure: it was signed in again (`mcc login`).
+pub fn clear_local_failure(paths: &Paths, name: &str) {
+    let mut saved = read_saved(paths, name);
+    if saved.local_failure.take().is_some() {
+        write_saved(paths, name, &saved);
+    }
+}
+
+/// The login reason this machine's last live lookup of `name` failed
+/// with (#148), so a row showing numbers from elsewhere still says so.
+/// None once the status line has cached numbers here since (a record
+/// without another machine's time beside it): Claude Code ran with this
+/// login here, so it works again.
+pub fn local_failure(paths: &Paths, name: &str) -> Option<Reason> {
+    let failure = read_saved(paths, name).local_failure?;
+    let at = failure.at?;
+    let since = std::fs::read(paths.profile_state_dir(name).join(USAGE_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| {
+            v.get(OWN_UPDATED_AT).is_none()
+                && v.get("updated_at")
+                    .and_then(timestamp)
+                    .is_some_and(|t| t > at)
+        });
+    (!since).then_some(failure.reason)
 }
 
 /// Whether mcc can read a Keychain here (macOS, or `MCC_SECURITY_BIN`).
@@ -1674,7 +1916,13 @@ mod tests {
             times_blob(Some(ms), Some(ms + 1000)),
         )
         .unwrap();
-        let t = login_times(d.path(), false, false);
+        let t = login_times(
+            &Paths::new(d.path().to_path_buf()),
+            "p",
+            d.path(),
+            false,
+            false,
+        );
         assert_eq!(t.deadline.at(), Some(at("2026-10-10T12:00:00Z")));
         assert_eq!(t.access_expires_at, None);
     }
@@ -1687,10 +1935,10 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let keychain = |service: &str| {
             asked.borrow_mut().push(service.to_string());
-            Some(times_blob(Some(newer.timestamp_millis()), None).into_bytes())
+            KeychainItem::Found(times_blob(Some(newer.timestamp_millis()), None).into_bytes())
         };
         // Nothing anywhere.
-        let t = find_times(d.path(), false, false, AccessExpiry::Read, keychain);
+        let t = find_times(d.path(), false, false, None, AccessExpiry::Read, keychain);
         assert_eq!(
             t.deadline,
             LoginDeadline::Unknown(UnknownDeadline::NoCredentials)
@@ -1705,7 +1953,7 @@ mod tests {
         )
         .unwrap();
         // The file alone, without the keychain.
-        let t = find_times(d.path(), false, false, AccessExpiry::Read, keychain);
+        let t = find_times(d.path(), false, false, None, AccessExpiry::Read, keychain);
         assert_eq!(
             t.deadline,
             LoginDeadline::Known {
@@ -1716,7 +1964,7 @@ mod tests {
         assert_eq!(t.access_expires_at, Some(older));
         assert!(asked.borrow().is_empty(), "the keychain was asked");
         // Both: the newer deadline wins, wherever it is.
-        let t = find_times(d.path(), true, true, AccessExpiry::Read, keychain);
+        let t = find_times(d.path(), true, true, None, AccessExpiry::Read, keychain);
         assert_eq!(
             t.deadline,
             LoginDeadline::Known {
@@ -1725,9 +1973,9 @@ mod tests {
             }
         );
         assert_eq!(asked.borrow().as_slice(), ["Claude Code-credentials"]);
-        let none = |_: &str| None;
+        let none = |_: &str| KeychainItem::NotFound;
         assert_eq!(
-            find_times(d.path(), true, true, AccessExpiry::Skip, none)
+            find_times(d.path(), true, true, None, AccessExpiry::Skip, none)
                 .deadline
                 .at(),
             Some(older)
@@ -1735,9 +1983,281 @@ mod tests {
         // A malformed file is unknown for that reason.
         std::fs::write(d.path().join(".credentials.json"), "{oops").unwrap();
         assert_eq!(
-            find_times(d.path(), false, true, AccessExpiry::Skip, none).deadline,
+            find_times(d.path(), false, true, None, AccessExpiry::Skip, none).deadline,
             LoginDeadline::Unknown(UnknownDeadline::Malformed)
         );
+    }
+
+    /// #148: what the cached read of profile `p` finds, with `dir` its
+    /// config dir: the file and the saved Keychain deadline, the Keychain
+    /// itself never asked.
+    fn cached_deadline(paths: &Paths, dir: &Path, is_default: bool) -> LoginDeadline {
+        let saved = saved_deadline(&read_saved(paths, "p"), dir, is_default);
+        let never = |_: &str| -> KeychainItem { panic!("the keychain was asked") };
+        find_times(dir, is_default, false, saved, AccessExpiry::Skip, never).deadline
+    }
+
+    fn write_file_deadline(dir: &Path, deadline: DateTime<Utc>) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(".credentials.json"),
+            times_blob(Some(deadline.timestamp_millis()), None),
+        )
+        .unwrap();
+    }
+
+    fn login_test_paths() -> (tempfile::TempDir, Paths, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::new(d.path().to_path_buf());
+        let dir = d.path().join("profiles/p");
+        std::fs::create_dir_all(&dir).unwrap();
+        (d, paths, dir)
+    }
+
+    #[test]
+    fn saved_login_deadline_newer_than_file_wins() {
+        let now = at("2026-12-02T07:00:00Z");
+        for (file, keychain) in [
+            // A stale file, its login over or nearly...
+            (at("2026-11-28T00:00:00Z"), at("2026-12-07T00:00:00Z")),
+            (at("2026-12-03T00:00:00Z"), at("2026-12-31T00:00:00Z")),
+            // ...or only a second older.
+            (at("2026-12-20T00:00:00Z"), at("2026-12-20T00:00:01Z")),
+        ] {
+            let (_d, paths, dir) = login_test_paths();
+            write_file_deadline(&dir, file);
+            save_keychain_read(
+                &paths,
+                "p",
+                &dir,
+                false,
+                KeychainRead::Deadline(keychain),
+                now,
+            );
+            assert_eq!(
+                cached_deadline(&paths, &dir, false),
+                LoginDeadline::Known {
+                    at: keychain,
+                    source: DeadlineSource::Keychain
+                }
+            );
+        }
+        // A Keychain-only login: no file at all.
+        let (_d, paths, dir) = login_test_paths();
+        let keychain = at("2026-12-02T00:42:00Z");
+        save_keychain_read(
+            &paths,
+            "p",
+            &dir,
+            false,
+            KeychainRead::Deadline(keychain),
+            now,
+        );
+        assert_eq!(cached_deadline(&paths, &dir, false).at(), Some(keychain));
+    }
+
+    #[test]
+    fn saved_login_deadline_older_than_file_loses() {
+        let (_d, paths, dir) = login_test_paths();
+        let now = at("2026-12-02T07:00:00Z");
+        let file = at("2026-12-30T00:00:00Z");
+        write_file_deadline(&dir, file);
+        save_keychain_read(
+            &paths,
+            "p",
+            &dir,
+            false,
+            KeychainRead::Deadline(at("2026-12-07T00:00:00Z")),
+            now,
+        );
+        assert_eq!(
+            cached_deadline(&paths, &dir, false),
+            LoginDeadline::Known {
+                at: file,
+                source: DeadlineSource::CredentialsFile
+            }
+        );
+    }
+
+    #[test]
+    fn saved_login_deadline_ignored_for_another_service() {
+        let (d, paths, dir) = login_test_paths();
+        let now = at("2026-12-02T07:00:00Z");
+        save_keychain_read(
+            &paths,
+            "p",
+            &dir,
+            false,
+            KeychainRead::Deadline(at("2026-12-07T00:00:00Z")),
+            now,
+        );
+        // Another config dir (the profile's moved), or the default's item:
+        // another Keychain item, so the saved deadline isn't theirs.
+        let moved = d.path().join("profiles/q");
+        assert_eq!(
+            cached_deadline(&paths, &moved, false),
+            LoginDeadline::Unknown(UnknownDeadline::NoCredentials)
+        );
+        assert_eq!(
+            cached_deadline(&paths, &dir, true),
+            LoginDeadline::Unknown(UnknownDeadline::NoCredentials)
+        );
+        let file = at("2026-11-28T00:00:00Z");
+        write_file_deadline(&moved, file);
+        assert_eq!(cached_deadline(&paths, &moved, false).at(), Some(file));
+    }
+
+    #[test]
+    fn keychain_read_replaces_saved_deadline_even_when_earlier() {
+        let (_d, paths, dir) = login_test_paths();
+        let file = at("2026-12-01T00:00:00Z");
+        write_file_deadline(&dir, file);
+        let item = std::cell::Cell::new(at("2026-12-30T00:00:00Z"));
+        let keychain = |_: &str| {
+            KeychainItem::Found(times_blob(Some(item.get().timestamp_millis()), None).into_bytes())
+        };
+        for deadline in [at("2026-12-30T00:00:00Z"), at("2026-12-10T00:00:00Z")] {
+            item.set(deadline);
+            let read = find_times(&dir, false, true, None, AccessExpiry::Skip, keychain).keychain;
+            assert_eq!(read, KeychainRead::Deadline(deadline));
+            save_keychain_read(&paths, "p", &dir, false, read, at("2026-12-02T07:00:00Z"));
+            assert_eq!(
+                cached_deadline(&paths, &dir, false),
+                LoginDeadline::Known {
+                    at: deadline,
+                    source: DeadlineSource::Keychain
+                }
+            );
+        }
+        // What the Keychain said, even when the file's deadline is newer.
+        item.set(at("2026-11-20T00:00:00Z"));
+        let t = find_times(&dir, false, true, None, AccessExpiry::Skip, keychain);
+        assert_eq!(t.deadline.at(), Some(file));
+        assert_eq!(
+            t.keychain,
+            KeychainRead::Deadline(at("2026-11-20T00:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn keychain_not_found_removes_saved_deadline() {
+        let no_deadline = |_: &str| KeychainItem::Found(times_blob(None, None).into_bytes());
+        let not_found = |_: &str| KeychainItem::NotFound;
+        let (_d, paths, dir) = login_test_paths();
+        let saved = paths.profile_state_dir("p").join(LOGIN_FILE);
+        for read in [
+            find_times(&dir, false, true, None, AccessExpiry::Skip, not_found).keychain,
+            find_times(&dir, false, true, None, AccessExpiry::Skip, no_deadline).keychain,
+        ] {
+            assert_eq!(read, KeychainRead::Absent);
+            save_keychain_read(
+                &paths,
+                "p",
+                &dir,
+                false,
+                KeychainRead::Deadline(at("2026-12-07T00:00:00Z")),
+                at("2026-12-02T07:00:00Z"),
+            );
+            assert!(saved.exists());
+            save_keychain_read(&paths, "p", &dir, false, read, at("2026-12-02T08:00:00Z"));
+            assert_eq!(
+                cached_deadline(&paths, &dir, false),
+                LoginDeadline::Unknown(UnknownDeadline::NoCredentials)
+            );
+            // Nothing else was in it: the file is gone.
+            assert!(!saved.exists());
+        }
+    }
+
+    #[test]
+    fn keychain_failure_keeps_saved_deadline() {
+        let (_d, paths, dir) = login_test_paths();
+        let kept = at("2026-12-07T00:00:00Z");
+        save_keychain_read(
+            &paths,
+            "p",
+            &dir,
+            false,
+            KeychainRead::Deadline(kept),
+            at("2026-12-02T07:00:00Z"),
+        );
+        let failed = |_: &str| KeychainItem::Failed;
+        let read = find_times(&dir, false, true, None, AccessExpiry::Skip, failed).keychain;
+        assert_eq!(read, KeychainRead::Unknown);
+        save_keychain_read(&paths, "p", &dir, false, read, at("2026-12-02T08:00:00Z"));
+        assert_eq!(cached_deadline(&paths, &dir, false).at(), Some(kept));
+    }
+
+    #[test]
+    fn a_local_login_failure_is_kept_until_the_login_works_here() {
+        let (_d, paths, dir) = login_test_paths();
+        let target = |api_key: bool| Target {
+            name: "p".into(),
+            config_dir: dir.clone(),
+            is_default: false,
+            api_key,
+            budget_usd: None,
+        };
+        let failed_at = at("2026-12-02T04:49:00Z");
+        let record = |u: Usage, t: Target, when: DateTime<Utc>| {
+            record_live_outcomes(&paths, &[t], &[u], when);
+        };
+        let cache = |extra: &str, updated: &str| {
+            std::fs::write(
+                paths.profile_state_dir("p").join(USAGE_FILE),
+                format!(r#"{{"updated_at":"{updated}"{extra}}}"#),
+            )
+            .unwrap();
+        };
+        // Each login reason is kept; an API-key profile's never is.
+        for reason in [
+            Reason::NotLoggedIn,
+            Reason::TokenExpired,
+            Reason::Unauthorized,
+        ] {
+            record(Usage::unavailable(reason), target(false), failed_at);
+            assert_eq!(local_failure(&paths, "p"), Some(reason));
+        }
+        record(
+            Usage::unavailable(Reason::NotLoggedIn),
+            target(true),
+            failed_at,
+        );
+        assert_eq!(local_failure(&paths, "p"), Some(Reason::Unauthorized));
+        record(
+            Usage::unavailable(Reason::NotLoggedIn),
+            target(false),
+            failed_at,
+        );
+        // Not a login reason: what was kept stays.
+        for other in [Reason::Network, Reason::RateLimited] {
+            record(Usage::unavailable(other), target(false), failed_at);
+            assert_eq!(local_failure(&paths, "p"), Some(Reason::NotLoggedIn));
+        }
+        // Numbers another machine had, saved here since: still signed out here.
+        cache(r#","own_updated_at":null"#, "2026-12-02T07:11:00Z");
+        assert_eq!(local_failure(&paths, "p"), Some(Reason::NotLoggedIn));
+        // The status line's numbers, from before the failure or the same second.
+        for updated in ["2026-12-02T00:09:00Z", "2026-12-02T04:49:00Z"] {
+            cache("", updated);
+            assert_eq!(local_failure(&paths, "p"), Some(Reason::NotLoggedIn));
+        }
+        // ...and from after it: Claude Code ran here with a login that works.
+        cache("", "2026-12-02T04:49:01Z");
+        assert_eq!(local_failure(&paths, "p"), None);
+        // Numbers from a live lookup here clear it; so does `mcc login`.
+        std::fs::remove_file(paths.profile_state_dir("p").join(USAGE_FILE)).unwrap();
+        assert_eq!(local_failure(&paths, "p"), Some(Reason::NotLoggedIn));
+        record(Usage::ok(None, None), target(false), failed_at);
+        assert_eq!(local_failure(&paths, "p"), None);
+        record(
+            Usage::unavailable(Reason::TokenExpired),
+            target(false),
+            failed_at,
+        );
+        clear_local_failure(&paths, "p");
+        assert_eq!(local_failure(&paths, "p"), None);
+        assert!(!paths.profile_state_dir("p").join(LOGIN_FILE).exists());
     }
 
     #[test]

@@ -621,11 +621,15 @@ fn onboarded(state_json: &Path) {
     }
 }
 
-/// Forget what mcc cached about `name`'s old account: its usage, and a
-/// failed token refresh.
+/// Forget what mcc cached about `name`'s old account: its usage, its
+/// saved login (#148), and a failed token refresh.
 fn forget_account_state(paths: &Paths, name: &str) {
     let dir = paths.profile_state_dir(name);
-    for file in [super::statusline::USAGE_FILE, refresh::FAILED_AT_FILE] {
+    for file in [
+        super::statusline::USAGE_FILE,
+        crate::usage::LOGIN_FILE,
+        refresh::FAILED_AT_FILE,
+    ] {
         let path = dir.join(file);
         if let Err(e) = std::fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound

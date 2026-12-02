@@ -145,6 +145,7 @@ fn trading_with_a_profile_swaps_both_accounts() {
     let sb = sandbox();
     sb.write(".mcc/state/default/usage.json", "{}");
     sb.write(".mcc/state/work/usage.json", "{}");
+    sb.write(".mcc/state/work/login.json", "{}");
     mcc(&sb)
         .args(["default", "work", "-y"])
         .assert()
@@ -188,6 +189,8 @@ fn trading_with_a_profile_swaps_both_accounts() {
     assert!(!cfg.contains("Acme (work)"), "{cfg}");
     assert!(!sb.exists(".mcc/state/default/usage.json"));
     assert!(!sb.exists(".mcc/state/work/usage.json"));
+    // Nor is the login it saved (#148): it was the old account's.
+    assert!(!sb.exists(".mcc/state/work/login.json"));
     let all = list(&sb);
     assert_eq!(by_name(&all, "default")["account"], WORK_ACCOUNT);
     assert_eq!(by_name(&all, "work")["account"], HOME_ACCOUNT);

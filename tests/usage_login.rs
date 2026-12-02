@@ -336,6 +336,139 @@ fn the_keychain_is_read_with_the_live_lookup_and_its_newer_deadline_wins() {
     );
 }
 
+// ---- #148: the Keychain deadline a live lookup saved ------------------------
+
+/// `login_expires_at` as `mcc usage` prints it: `ms` to the second.
+fn rfc3339_ms(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The default's row of the cached `mcc usage --json-v2`.
+fn cached_default(sb: &Sandbox) -> serde_json::Value {
+    let o = run(sb.mcc().args(["usage", "--json-v2"]));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v = json(o.stdout.as_bytes());
+    by_name(v["profiles"].as_array().unwrap(), "default").clone()
+}
+
+/// The default's Keychain item, with login deadline `deadline_ms`.
+fn seed_default_keychain(sb: &Sandbox, deadline_ms: i64) {
+    sb.write(
+        "fake-keychain/Claude Code-credentials",
+        &oauth_blob_with_deadline("tok-keychain-e5", now_ms() + HOUR_MS, Some(deadline_ms)),
+    );
+}
+
+#[test]
+fn cached_read_uses_the_saved_keychain_deadline_without_running_security() {
+    // A .credentials.json Claude Code no longer updates, its login ended or
+    // about to, beside the Keychain item it really uses, renewed.
+    for stale in [now_ms() - HOUR_MS, now_ms() + DAY_MS] {
+        let sb = sandbox();
+        sb.seed_login(".claude", "tok-default-a1", now_ms() + HOUR_MS, stale);
+        let renewed = now_ms() + 20 * DAY_MS;
+        seed_default_keychain(&sb, renewed);
+        let o = run(sb.mcc().args(["usage", "--all", "--json"]));
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(sb.exists("security.log"));
+        std::fs::remove_file(sb.path("security.log")).unwrap();
+        // The cached read follows the saved Keychain deadline, not the file's.
+        let d = cached_default(&sb);
+        assert_eq!(d["login_expires_source"], "keychain", "{d}");
+        assert_eq!(d["login_expires_at"], rfc3339_ms(renewed), "{d}");
+        assert_eq!(d["login_warning"], false, "{d}");
+        let o = run(sb.mcc().arg("usage"));
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!o.stderr.contains("Login for 'default'"), "{}", o.stderr);
+        // ...without ever asking the Keychain.
+        assert!(!sb.exists("security.log"), "the keychain was read");
+    }
+}
+
+#[test]
+fn keychain_only_login_warns_on_the_cached_read() {
+    let sb = sandbox();
+    std::fs::remove_file(sb.path(".claude/.credentials.json")).unwrap();
+    let ends = now_ms() + DAY_MS;
+    seed_default_keychain(&sb, ends);
+    // Never looked up live: unknown, as before.
+    assert_eq!(
+        cached_default(&sb)["login_expires_at"],
+        serde_json::Value::Null
+    );
+    let o = run(sb.mcc().args(["usage", "--all"]));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    std::fs::remove_file(sb.path("security.log")).unwrap();
+    let d = cached_default(&sb);
+    assert_eq!(d["login_expires_at"], rfc3339_ms(ends), "{d}");
+    assert_eq!(d["login_expires_source"], "keychain", "{d}");
+    assert_eq!(d["login_warning"], true, "{d}");
+    let o = run(sb.mcc().arg("usage"));
+    assert!(
+        o.stderr.contains("Login for 'default' expires in"),
+        "{}",
+        o.stderr
+    );
+    assert!(!sb.exists("security.log"), "the keychain was read");
+}
+
+#[test]
+fn live_lookup_saves_the_keychain_deadline() {
+    // Each live read replaces what the last one saved with the Keychain's
+    // own deadline, even an earlier one; an item gone leaves the file's.
+    let sb = sandbox();
+    let file = now_ms() + 25 * DAY_MS;
+    sb.seed_login(".claude", "tok-default-a1", now_ms() + HOUR_MS, file);
+    for keychain in [now_ms() + 28 * DAY_MS, now_ms() + 27 * DAY_MS] {
+        seed_default_keychain(&sb, keychain);
+        assert_eq!(run(sb.mcc().args(["usage", "--all"])).code, 0);
+        let d = cached_default(&sb);
+        assert_eq!(d["login_expires_at"], rfc3339_ms(keychain), "{d}");
+        assert_eq!(d["login_expires_source"], "keychain", "{d}");
+    }
+    std::fs::remove_file(sb.path("fake-keychain/Claude Code-credentials")).unwrap();
+    assert_eq!(run(sb.mcc().args(["usage", "--all"])).code, 0);
+    let d = cached_default(&sb);
+    assert_eq!(d["login_expires_at"], rfc3339_ms(file), "{d}");
+    assert_eq!(d["login_expires_source"], "credentials_file", "{d}");
+}
+
+#[test]
+fn mcc_login_saves_the_keychain_deadline_and_clears_a_local_logout() {
+    // #148: signed out here, a live lookup says so, and the cached read
+    // keeps saying it, even without other machines.
+    let sb = sandbox();
+    std::fs::remove_file(sb.path(".claude/.credentials.json")).unwrap();
+    assert_eq!(run(sb.mcc().args(["usage", "--all"])).code, 0);
+    let d = cached_default(&sb);
+    assert_eq!(d["local_reason"], "not_logged_in", "{d}");
+    // Signed in again: Claude Code writes the file, and has a Keychain item.
+    let keychain = now_ms() + 20 * DAY_MS;
+    seed_default_keychain(&sb, keychain);
+    let renewed = oauth_blob_with_deadline(
+        "tok-renewed-c3",
+        now_ms() + 8 * HOUR_MS,
+        Some(now_ms() + 30 * DAY_MS),
+    );
+    let o = run(sb
+        .mcc()
+        .env("FAKE_LOGIN_CREDS", &renewed)
+        .args(["login", "default"]));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let d = cached_default(&sb);
+    assert!(d.get("local_reason").is_none(), "{d}");
+    // The Keychain's deadline was saved too: with the file gone, the cached
+    // read still knows it.
+    std::fs::remove_file(sb.path(".claude/.credentials.json")).unwrap();
+    std::fs::remove_file(sb.path("security.log")).unwrap();
+    let d = cached_default(&sb);
+    assert_eq!(d["login_expires_at"], rfc3339_ms(keychain), "{d}");
+    assert_eq!(d["login_expires_source"], "keychain", "{d}");
+    assert!(!sb.exists("security.log"), "the keychain was read");
+}
+
 #[test]
 fn no_token_leak() {
     let sb = sandbox();
