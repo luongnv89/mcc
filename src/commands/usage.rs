@@ -424,7 +424,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
             // what is shown and saved.
             interrupted = crate::refresh::refresh_expired(paths, cfg, &targets, &mut found);
             // So that `mcc usage` without --all shows these numbers next time.
-            usage::save_to_cache(paths, &targets, &found);
+            usage::save_to_cache(paths, cfg, &targets, &found);
         }
         if protocol {
             // So the machine reading this one can tell which numbers are newer.
@@ -838,7 +838,7 @@ fn lookup_with_machines(
                 usage::fetch_all(&live_targets)
             };
             interrupted = crate::refresh::refresh_expired(paths, cfg, &live_targets, &mut found);
-            usage::save_to_cache(paths, &live_targets, &found);
+            usage::save_to_cache(paths, cfg, &live_targets, &found);
             usage::stamp_live(&mut found, Utc::now());
             // After the stamp: numbers this run saves later are never newer.
             usage::record_live_outcomes(paths, &live_targets, &found, Utc::now());
@@ -891,7 +891,7 @@ fn lookup_with_machines(
         .iter()
         .filter_map(|e| machines::own_time(&e.usage))
         .max();
-    merge_accounts(paths, entries, &mut views, args.all);
+    merge_accounts(paths, cfg, entries, &mut views, args.all);
     (views, local_updated, interrupted)
 }
 
@@ -916,6 +916,7 @@ fn mark_local_failures(paths: &Paths, entries: &mut [Entry]) {
 /// Claude Code try to refresh it.
 fn merge_accounts(
     paths: &Paths,
+    cfg: &Config,
     entries: &mut [Entry],
     views: &mut [MachineView],
     refreshed: bool,
@@ -999,7 +1000,7 @@ fn merge_accounts(
     for e in entries.iter_mut() {
         update(LOCAL_MACHINE, e);
         if e.account_id.is_some() {
-            usage::save_point(paths, &e.name, &e.usage);
+            usage::save_point(paths, cfg, &e.name, &e.usage);
         }
     }
     for v in views.iter_mut() {

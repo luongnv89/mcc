@@ -193,6 +193,15 @@ shows "config get returns the value" "Acme" config get profiles.job.label
 ok "config edit (EDITOR=true)" config edit
 ok "statusline install" statusline install
 ok "statusline uninstall" statusline uninstall
+# The shim (Claude Code pipes its status JSON in) writes the usage export (#152).
+export_file="$S/.mcc/share/usage/default.json"
+out="$(printf '{"rate_limits":{"seven_day":{"used_percentage":12,"resets_at":%s}}}' \
+  "$(($(date +%s) + 86400))" | mcc statusline 2>&1)" || true
+if grep -q '"schema": "mcc-usage/1"' "$export_file" 2>/dev/null && ! grep -q '@' "$export_file"; then
+  report ok "statusline writes the usage export" "$out"
+else
+  report fail "statusline writes the usage export" "$out$(cat "$export_file" 2>&1)"
+fi
 shows "completions zsh" "#compdef mcc" completions zsh
 ok "completions bash" completions bash
 ok "completions fish" completions fish

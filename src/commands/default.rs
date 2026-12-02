@@ -622,8 +622,16 @@ fn onboarded(state_json: &Path) {
 }
 
 /// Forget what mcc cached about `name`'s old account: its usage, its
-/// saved login (#148), and a failed token refresh.
+/// usage export (#152, so the old account's numbers never show under the
+/// new one's identity; the next status-line refresh or `mcc usage --all`
+/// writes it again), its saved login (#148), and a failed token refresh.
 fn forget_account_state(paths: &Paths, name: &str) {
+    if let Err(e) = crate::usage_export::remove(paths, name) {
+        crate::log::write(
+            "WARN",
+            &format!("default: could not remove the usage export of {name}: {e:#}"),
+        );
+    }
     let dir = paths.profile_state_dir(name);
     for file in [
         super::statusline::USAGE_FILE,

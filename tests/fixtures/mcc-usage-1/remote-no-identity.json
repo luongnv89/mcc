@@ -1,0 +1,15 @@
+{
+  "schema": "mcc-usage/1",
+  "alias": "lab",
+  "account_uuid": null,
+  "org_uuid": null,
+  "org_type": null,
+  "measured_at": "2026-12-02T19:58:00Z",
+  "written_at": "2026-12-02T20:10:29Z",
+  "source": "remote",
+  "five_hour": null,
+  "seven_day": {
+    "used_percentage": 71.5,
+    "resets_at": null
+  }
+}

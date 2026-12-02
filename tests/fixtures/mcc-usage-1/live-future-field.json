@@ -1,0 +1,16 @@
+{
+  "schema": "mcc-usage/1",
+  "alias": "default",
+  "account_uuid": "0d4c2b1a-8e7f-4a6b-9c5d-3e2f1a0b9c8d",
+  "org_uuid": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+  "org_type": "claude_team",
+  "measured_at": "2026-12-02T20:10:29.250Z",
+  "written_at": "2026-12-02T20:10:30Z",
+  "source": "live",
+  "five_hour": {
+    "used_percentage": 0,
+    "resets_at": "2026-12-03T00:40:00Z"
+  },
+  "seven_day": null,
+  "a_field_added_later": true
+}

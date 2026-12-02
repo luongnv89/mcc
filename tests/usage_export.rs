@@ -1,0 +1,606 @@
+//! The usage export (#152): `~/.mcc/share/usage/<alias>.json`, schema
+//! `mcc-usage/1`, written beside each profile's statusline cache by the
+//! status-line shim, `mcc usage --all` and the `--remote` merge, for apps
+//! that read files only (CUStats for Mac). Every test runs in a sandbox
+//! (`MCC_HOME`), with the usage endpoint a local stub and ssh a fake.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use common::{
+    HOUR_MS, Sandbox, UsageStub, json, now_ms, seed_usage_cache, stdout_of, usage_sandbox,
+    usage_stub, with_profile,
+};
+use serde_json::{Value, json};
+
+const STATUS: &str = r#"{"model":{"id":"claude-opus-5"},"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":RESET5},"seven_day":{"used_percentage":41.2,"resets_at":RESET7}}}"#;
+
+/// The keys an export has, in order: nothing else, ever, from mcc-usage/1.
+const KEYS: [&str; 10] = [
+    "schema",
+    "alias",
+    "account_uuid",
+    "org_uuid",
+    "org_type",
+    "measured_at",
+    "written_at",
+    "source",
+    "five_hour",
+    "seven_day",
+];
+
+const ACCOUNT_UUID: &str = "acc-11111111-2222-4333-8444-555555555555";
+const ORG_UUID: &str = "org-66666666-7777-4888-9999-000000000000";
+
+/// Claude Code's status JSON, with windows resetting in 2 hours and 3 days.
+fn status() -> String {
+    let now = chrono::Utc::now().timestamp();
+    STATUS
+        .replace("RESET5", &(now + 2 * 3600).to_string())
+        .replace("RESET7", &(now + 3 * 86400).to_string())
+}
+
+fn export_rel(alias: &str) -> String {
+    format!(".mcc/share/usage/{alias}.json")
+}
+
+/// `alias`'s export, checked against the schema and the key list.
+fn export(sb: &Sandbox, alias: &str) -> Value {
+    let raw = sb.read(&export_rel(alias));
+    let v = json(raw.as_bytes());
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, KEYS, "{raw}");
+    assert_eq!(v["alias"], alias);
+    if let Err(e) = validate(&schema(), &v, &schema()) {
+        panic!("{e}: {raw}");
+    }
+    v
+}
+
+/// The default signed in with full identifiers in `~/.claude.json`,
+/// `work` (a clone) recorded by `mcc add` as fake@example.com, its state
+/// file naming the same login with its identifiers, and `lab` (fresh)
+/// never signed in. The shim is installed and synced to the profiles.
+fn sandbox() -> Sandbox {
+    let sb = Sandbox::new();
+    sb.seed_default();
+    let mut state = json(sb.read(".claude.json").as_bytes());
+    state["oauthAccount"] = json!({
+        "emailAddress": "me@example.com",
+        "accountUuid": ACCOUNT_UUID,
+        "organizationUuid": ORG_UUID,
+        "organizationType": "claude_max",
+        "organizationName": "Acme",
+        "displayName": "Me",
+    });
+    sb.write(".claude.json", &state.to_string());
+    with_profile(&sb, "work", "--clone");
+    with_profile(&sb, "lab", "--fresh");
+    sb.write(
+        ".mcc/profiles/work/.claude.json",
+        r#"{"oauthAccount":{"emailAddress":"fake@example.com","accountUuid":"acc-work","organizationUuid":"org-work","organizationType":"claude_team"}}"#,
+    );
+    sb.mcc().args(["statusline", "install"]).assert().success();
+    sb.mcc()
+        .args(["sync", "--all", "--only", "settings", "--yes"])
+        .assert()
+        .success();
+    sb
+}
+
+/// Run the shim as Claude Code does for the config dir `dir` (`None`: the
+/// default profile), with `umask` set first.
+fn render(sb: &Sandbox, dir: Option<&str>, input: &str, umask: &str) {
+    let settings = match dir {
+        Some(d) => format!("{d}/settings.json"),
+        None => ".claude/settings.json".into(),
+    };
+    let cmd = json(sb.read(&settings).as_bytes())["statusLine"]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let base = sb.mcc();
+    let mut c = std::process::Command::new("sh");
+    c.env_clear()
+        .envs(base.get_envs().filter_map(|(k, v)| v.map(|v| (k, v))))
+        .current_dir(sb.home())
+        .args(["-c", &format!("umask {umask}; {cmd}")]);
+    if let Some(d) = dir {
+        c.env("CLAUDE_CONFIG_DIR", sb.path(d));
+    }
+    assert_cmd::Command::from_std(c)
+        .write_stdin(input)
+        .timeout(Duration::from_secs(20))
+        .assert()
+        .success();
+}
+
+fn mode(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+/// Neither an email nor a token anywhere in the exports.
+fn assert_no_secrets(sb: &Sandbox) {
+    let dir = sb.path(".mcc/share/usage");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let raw = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        for secret in [
+            "@",
+            "me@example.com",
+            "fake@example.com",
+            "default-token",
+            "test-token",
+            "token",
+            "email",
+            "Acme",
+            "credentials",
+        ] {
+            assert!(!raw.contains(secret), "{secret:?} in {raw}");
+        }
+    }
+}
+
+#[test]
+fn the_shim_writes_the_export_of_the_default_and_of_a_profile() {
+    let sb = sandbox();
+    render(&sb, None, &status(), "022");
+    let d = export(&sb, "default");
+    assert_eq!(d["schema"], "mcc-usage/1");
+    assert_eq!(d["source"], "statusline");
+    // The default's identity comes from ~/.claude.json.
+    assert_eq!(d["account_uuid"], ACCOUNT_UUID);
+    assert_eq!(d["org_uuid"], ORG_UUID);
+    assert_eq!(d["org_type"], "claude_max");
+    assert_eq!(d["five_hour"]["used_percentage"], 23.5);
+    assert_eq!(d["seven_day"]["used_percentage"], 41.2);
+    // ISO times, the reset converted from Claude Code's epoch seconds.
+    let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
+    let reset =
+        chrono::DateTime::from_timestamp(cache["seven_day"]["resets_at"].as_i64().unwrap(), 0)
+            .unwrap()
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert_eq!(d["seven_day"]["resets_at"], reset);
+    assert_eq!(d["measured_at"], cache["updated_at"]);
+    assert_eq!(d["written_at"], d["measured_at"]);
+
+    // A profile: `mcc add`'s record, completed from its state file (the
+    // same login).
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    let w = export(&sb, "work");
+    assert_eq!(w["source"], "statusline");
+    assert_eq!(w["account_uuid"], "acc-work");
+    assert_eq!(w["org_uuid"], "org-work");
+    assert_eq!(w["org_type"], "claude_team");
+    assert_no_secrets(&sb);
+
+    // No rate limits (before the first response): the export stays as is.
+    let before = sb.read(&export_rel("work"));
+    render(&sb, Some(".mcc/profiles/work"), r#"{"model":{}}"#, "022");
+    assert_eq!(sb.read(&export_rel("work")), before);
+}
+
+#[test]
+fn the_recorded_account_comes_before_the_state_file() {
+    let sb = sandbox();
+    // A record with every identifier wins over what the state file says.
+    let cfg = sb.read(".mcc/config.toml");
+    let cfg = cfg.replacen(
+        "[profiles.work.account]\n",
+        "[profiles.work.account]\nuuid = \"acc-recorded\"\norganization_uuid = \"org-recorded\"\norganization_type = \"claude_pro\"\n",
+        1,
+    );
+    assert!(cfg.contains("acc-recorded"), "{cfg}");
+    sb.write(".mcc/config.toml", &cfg);
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    let w = export(&sb, "work");
+    assert_eq!(w["account_uuid"], "acc-recorded");
+    assert_eq!(w["org_uuid"], "org-recorded");
+    assert_eq!(w["org_type"], "claude_pro");
+
+    // A state file of another login never fills a record's gaps.
+    let sb = sandbox();
+    sb.write(
+        ".mcc/profiles/work/.claude.json",
+        r#"{"oauthAccount":{"emailAddress":"other@example.com","accountUuid":"acc-other","organizationType":"claude_max"}}"#,
+    );
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    let w = export(&sb, "work");
+    assert_eq!(w["account_uuid"], Value::Null);
+    assert_eq!(w["org_type"], Value::Null);
+}
+
+#[test]
+fn a_profile_without_identity_still_gets_its_export() {
+    let sb = sandbox();
+    render(&sb, Some(".mcc/profiles/lab"), &status(), "022");
+    let lab = export(&sb, "lab");
+    for key in ["account_uuid", "org_uuid", "org_type"] {
+        assert_eq!(lab[key], Value::Null, "{key}: {lab}");
+    }
+    assert_eq!(lab["five_hour"]["used_percentage"], 23.5);
+}
+
+#[test]
+fn the_export_is_world_readable_whatever_the_umask() {
+    let sb = sandbox();
+    render(&sb, None, &status(), "077");
+    assert_eq!(mode(&sb.path(&export_rel("default"))), 0o644);
+    assert_eq!(mode(&sb.path(".mcc/share/usage")), 0o755);
+    assert_eq!(mode(&sb.path(".mcc/share")), 0o755);
+    // Rewritten over a 0600 file: 0644 again, and no temp file left.
+    std::fs::set_permissions(
+        sb.path(&export_rel("default")),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    render(&sb, None, &status(), "077");
+    assert_eq!(mode(&sb.path(&export_rel("default"))), 0o644);
+    let names: Vec<String> = std::fs::read_dir(sb.path(".mcc/share/usage"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["default.json"]);
+}
+
+#[test]
+fn a_window_that_has_reset_is_written_as_null() {
+    let sb = sandbox();
+    let now = chrono::Utc::now().timestamp();
+    let input = STATUS
+        .replace("RESET5", &(now - 60).to_string())
+        .replace("RESET7", &(now + 86400).to_string());
+    render(&sb, None, &input, "022");
+    let d = export(&sb, "default");
+    assert_eq!(d["five_hour"], Value::Null);
+    assert_eq!(d["seven_day"]["used_percentage"], 41.2);
+}
+
+#[test]
+fn an_api_key_profile_gets_no_export() {
+    let sb = Sandbox::new();
+    sb.seed_default();
+    sb.mcc()
+        .args(["add", "api", "--fresh", "--api-key-helper", "echo x", "-y"])
+        .assert()
+        .success();
+    // `mcc add` gave its settings the shim (in its overlay). Even a status with rate
+    // limits writes no export for it.
+    render(&sb, Some(".mcc/profiles/api"), &status(), "022");
+    render(
+        &sb,
+        Some(".mcc/profiles/api"),
+        r#"{"cost":{"total_cost_usd":0.5},"session_id":"s1"}"#,
+        "022",
+    );
+    // The shim did run for it (it cached what it got), yet no export.
+    assert!(sb.exists(".mcc/state/api/usage.json"));
+    assert!(!sb.exists(&export_rel("api")));
+}
+
+#[test]
+fn usage_all_writes_a_live_export_for_each_profile_it_looked_up() {
+    let sb = usage_sandbox();
+    let mut state = json(sb.read(".claude.json").as_bytes());
+    state["oauthAccount"]["accountUuid"] = json!(ACCOUNT_UUID);
+    sb.write(".claude.json", &state.to_string());
+    let stub = usage_stub();
+    let before = chrono::Utc::now().timestamp();
+    sb.mcc()
+        .env("MCC_USAGE_URL", &stub.url)
+        .args(["usage", "--all"])
+        .assert()
+        .success();
+    let d = export(&sb, "default");
+    assert_eq!(d["source"], "live");
+    assert_eq!(d["account_uuid"], ACCOUNT_UUID);
+    assert_eq!(d["five_hour"]["used_percentage"], 42.4);
+    assert_eq!(d["seven_day"]["used_percentage"], 18.0);
+    let measured = chrono::DateTime::parse_from_rfc3339(d["measured_at"].as_str().unwrap())
+        .unwrap()
+        .timestamp();
+    assert!(measured >= before, "{d}");
+    let w = export(&sb, "work");
+    assert_eq!(w["source"], "live");
+    assert_eq!(w["seven_day"]["used_percentage"], 64.0);
+    // `lab` is signed out: nothing looked up, no export.
+    assert!(!sb.exists(&export_rel("lab")));
+    assert_no_secrets(&sb);
+
+    // A failed lookup leaves the export as it was.
+    let before = sb.read(&export_rel("work"));
+    let down = UsageStub::start(|_| (500, "{}".into()));
+    sb.mcc()
+        .env("MCC_USAGE_URL", &down.url)
+        .args(["usage", "--all"])
+        .assert()
+        .success();
+    assert_eq!(sb.read(&export_rel("work")), before);
+}
+
+/// A machine with the default signed in to `email` (a valid token).
+fn machine(email: &str, token: &str) -> Sandbox {
+    let sb = Sandbox::new();
+    sb.seed_default();
+    sb.sign_in(".claude", ".claude.json", email);
+    sb.seed_oauth(".claude", token, now_ms() + HOUR_MS);
+    sb
+}
+
+#[test]
+fn the_remote_merge_writes_a_remote_export_with_the_other_machines_time() {
+    let local = machine("ann@example.com", "tok-1");
+    let lab = machine("ann@example.com", "tok-2");
+    seed_usage_cache(&local, "default", None, Some((20.0, 86400)), 30 * 60);
+    seed_usage_cache(&lab, "default", None, Some((70.0, 86400)), 60);
+    local.add_machine("lab", "lab-host", Some(&lab), None);
+    let stub = UsageStub::start(|_| (500, "{}".into()));
+    stdout_of(
+        local
+            .mcc()
+            .env("MCC_USAGE_URL", &stub.url)
+            .args(["usage", "--json-v2", "--remote"]),
+    );
+    let d = export(&local, "default");
+    assert_eq!(d["source"], "remote");
+    assert_eq!(d["seven_day"]["used_percentage"], 70.0);
+    let theirs = json(lab.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(d["measured_at"], theirs["updated_at"]);
+    assert_ne!(d["written_at"], d["measured_at"]);
+    assert!(stub.requests().is_empty(), "nothing looked up live");
+    assert_no_secrets(&local);
+
+    // An older point elsewhere writes nothing.
+    std::fs::remove_file(local.path(&export_rel("default"))).unwrap();
+    seed_usage_cache(&local, "default", None, Some((10.0, 86400)), 10);
+    stdout_of(
+        local
+            .mcc()
+            .env("MCC_USAGE_URL", &stub.url)
+            .args(["usage", "--json-v2", "--remote"]),
+    );
+    assert!(!local.exists(&export_rel("default")));
+}
+
+#[test]
+fn delete_removes_the_export_and_rename_moves_it() {
+    let sb = sandbox();
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    render(&sb, Some(".mcc/profiles/lab"), &status(), "022");
+    let before = export(&sb, "work");
+
+    sb.mcc().args(["rename", "work", "job"]).assert().success();
+    assert!(!sb.exists(&export_rel("work")));
+    let job = export(&sb, "job");
+    for key in KEYS.iter().filter(|k| **k != "alias") {
+        assert_eq!(job[*key], before[*key], "{key}");
+    }
+
+    sb.mcc()
+        .args(["delete", "job", "--yes", "--keep-auth"])
+        .assert()
+        .success();
+    assert!(!sb.exists(&export_rel("job")));
+    // Another profile's export stays.
+    assert!(sb.exists(&export_rel("lab")));
+}
+
+#[test]
+fn switching_the_default_account_drops_the_old_accounts_exports() {
+    let sb = Sandbox::new();
+    sb.seed_default();
+    with_profile(&sb, "work", "--clone");
+    sb.sign_in(".claude", ".claude.json", "me@home.test");
+    sb.sign_in(
+        ".mcc/profiles/work",
+        ".mcc/profiles/work/.claude.json",
+        "dev@acme.test",
+    );
+    sb.mcc().args(["statusline", "install"]).assert().success();
+    sb.mcc()
+        .args(["sync", "work", "--only", "settings", "--yes"])
+        .assert()
+        .success();
+    render(&sb, None, &status(), "022");
+    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert!(sb.exists(&export_rel("default")));
+    assert!(sb.exists(&export_rel("work")));
+
+    // A trade: both profiles change accounts, so neither keeps the old
+    // account's numbers under its new identity.
+    sb.mcc()
+        .env("FAKE_PER_DIR", "1")
+        .args(["default", "work", "-y"])
+        .assert()
+        .success();
+    assert!(!sb.exists(&export_rel("default")));
+    assert!(!sb.exists(&export_rel("work")));
+
+    // The next refresh writes the new account's.
+    render(&sb, None, &status(), "022");
+    export(&sb, "default");
+}
+
+#[test]
+fn the_schema_validates_the_fixtures_and_rejects_bad_documents() {
+    let schema = schema();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcc-usage-1");
+    let mut n = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let doc = json(&std::fs::read(&path).unwrap());
+        if let Err(e) = validate(&schema, &doc, &schema) {
+            panic!("{}: {e}", path.display());
+        }
+        n += 1;
+    }
+    assert!(n >= 3, "fixtures found: {n}");
+
+    let good = json(&std::fs::read(dir.join("statusline.json")).unwrap());
+    let bad = |edit: &dyn Fn(&mut Value)| {
+        let mut doc = good.clone();
+        edit(&mut doc);
+        validate(&schema, &doc, &schema).err()
+    };
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(&str, Edit)> = vec![
+        ("schema 2", Box::new(|d| d["schema"] = json!("mcc-usage/2"))),
+        (
+            "no alias",
+            Box::new(|d| drop(d.as_object_mut().unwrap().remove("alias"))),
+        ),
+        (
+            "no org_type",
+            Box::new(|d| drop(d.as_object_mut().unwrap().remove("org_type"))),
+        ),
+        (
+            "epoch time",
+            Box::new(|d| d["measured_at"] = json!(1792500000)),
+        ),
+        (
+            "local time",
+            Box::new(|d| d["written_at"] = json!("2026-12-02T20:10:29+01:00")),
+        ),
+        ("unknown source", Box::new(|d| d["source"] = json!("cache"))),
+        (
+            "string percent",
+            Box::new(|d| d["five_hour"]["used_percentage"] = json!("2")),
+        ),
+        (
+            "negative percent",
+            Box::new(|d| d["five_hour"]["used_percentage"] = json!(-1)),
+        ),
+        (
+            "window without reset",
+            Box::new(|d| drop(d["seven_day"].as_object_mut().unwrap().remove("resets_at"))),
+        ),
+        (
+            "bad reset",
+            Box::new(|d| d["seven_day"]["resets_at"] = json!("tomorrow")),
+        ),
+        ("uuid number", Box::new(|d| d["account_uuid"] = json!(5))),
+        ("not an object", Box::new(|d| *d = json!([]))),
+    ];
+    for (name, edit) in cases {
+        assert!(bad(&*edit).is_some(), "{name} was accepted");
+    }
+}
+
+// ---- a small JSON Schema validator ------------------------------------------
+//
+// mcc has no JSON Schema crate (and adding one would fetch it); this checks
+// the keywords docs/mcc-usage-1.schema.json uses and fails on any other, so
+// the schema can't grow a keyword these tests silently ignore.
+
+fn schema() -> Value {
+    json(
+        &std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/mcc-usage-1.schema.json"))
+            .unwrap(),
+    )
+}
+
+fn validate(s: &Value, v: &Value, root: &Value) -> Result<(), String> {
+    let s = s.as_object().ok_or("a schema is an object")?;
+    for (key, want) in s {
+        match key.as_str() {
+            "$schema" | "$id" | "title" | "description" | "$defs" => {}
+            "type" => {
+                let types: Vec<&str> = match want {
+                    Value::String(t) => vec![t],
+                    Value::Array(ts) => ts.iter().filter_map(Value::as_str).collect(),
+                    _ => return Err("bad type".into()),
+                };
+                if !types.iter().any(|t| is_type(v, t)) {
+                    return Err(format!("{v} is not {types:?}"));
+                }
+            }
+            "const" if v != want => return Err(format!("{v} is not {want}")),
+            "const" => {}
+            "enum" => {
+                if !want.as_array().unwrap().contains(v) {
+                    return Err(format!("{v} is not one of {want}"));
+                }
+            }
+            "required" => {
+                for k in want.as_array().unwrap() {
+                    let k = k.as_str().unwrap();
+                    if v.as_object().is_some_and(|o| !o.contains_key(k)) {
+                        return Err(format!("{k} is missing"));
+                    }
+                }
+            }
+            "properties" => {
+                if let Some(o) = v.as_object() {
+                    for (k, sub) in want.as_object().unwrap() {
+                        if let Some(x) = o.get(k) {
+                            validate(sub, x, root).map_err(|e| format!("{k}: {e}"))?;
+                        }
+                    }
+                }
+            }
+            "$ref" => {
+                let name = want
+                    .as_str()
+                    .and_then(|r| r.strip_prefix("#/$defs/"))
+                    .ok_or("only local $defs refs")?;
+                validate(&root["$defs"][name], v, root)?;
+            }
+            "anyOf" => {
+                let all = want.as_array().unwrap();
+                if !all.iter().any(|sub| validate(sub, v, root).is_ok()) {
+                    return Err(format!("{v} matches no anyOf branch"));
+                }
+            }
+            "pattern" => {
+                if let Some(text) = v.as_str() {
+                    let re = regex::Regex::new(want.as_str().unwrap()).unwrap();
+                    if !re.is_match(text) {
+                        return Err(format!("{text:?} doesn't match {want}"));
+                    }
+                }
+            }
+            "minimum" => {
+                if let Some(n) = v.as_f64()
+                    && n < want.as_f64().unwrap()
+                {
+                    return Err(format!("{n} < {want}"));
+                }
+            }
+            "minLength" => {
+                if let Some(text) = v.as_str()
+                    && (text.chars().count() as u64) < want.as_u64().unwrap()
+                {
+                    return Err(format!("{text:?} is too short"));
+                }
+            }
+            other => return Err(format!("the test validator doesn't know {other:?}")),
+        }
+    }
+    Ok(())
+}
+
+fn is_type(v: &Value, t: &str) -> bool {
+    match t {
+        "null" => v.is_null(),
+        "string" => v.is_string(),
+        "number" => v.is_number(),
+        "integer" => v.is_i64() || v.is_u64(),
+        "boolean" => v.is_boolean(),
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        _ => false,
+    }
+}
+
+#[test]
+fn the_validator_checks_types_and_refs() {
+    let root = json!({"$defs": {"t": {"type": "string", "pattern": "^a$"}}});
+    let s = json!({"anyOf": [{"type": "null"}, {"$ref": "#/$defs/t"}]});
+    assert!(validate(&s, &json!(null), &root).is_ok());
+    assert!(validate(&s, &json!("a"), &root).is_ok());
+    assert!(validate(&s, &json!("b"), &root).is_err());
+    assert!(validate(&s, &json!(1), &root).is_err());
+    assert!(validate(&json!({"oneOf": []}), &json!(1), &root).is_err());
+}

@@ -1,0 +1,18 @@
+{
+  "schema": "mcc-usage/1",
+  "alias": "csdaisy",
+  "account_uuid": "4b1f0c7e-9a52-4d3e-8f61-2c7d9e0a1b23",
+  "org_uuid": "9e8d7c6b-5a49-4382-9170-6f5e4d3c2b1a",
+  "org_type": "claude_max",
+  "measured_at": "2026-12-02T20:10:29Z",
+  "written_at": "2026-12-02T20:10:29Z",
+  "source": "statusline",
+  "five_hour": {
+    "used_percentage": 2.0,
+    "resets_at": "2026-12-03T00:40:00Z"
+  },
+  "seven_day": {
+    "used_percentage": 33.0,
+    "resets_at": "2026-12-04T07:00:00Z"
+  }
+}

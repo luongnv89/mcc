@@ -1205,7 +1205,7 @@ const OWN_UPDATED_AT: &str = "own_updated_at";
 /// Numbers from another machine keep this machine's own time beside them
 /// ([`Usage::own_updated_at`]). `true` when saved; a failed write is
 /// logged.
-pub fn save_point(paths: &Paths, name: &str, u: &Usage) -> bool {
+pub fn save_point(paths: &Paths, cfg: &crate::config::Config, name: &str, u: &Usage) -> bool {
     let Some(at) = u.updated_at.filter(|_| u.status == Status::Ok) else {
         return false;
     };
@@ -1230,6 +1230,13 @@ pub fn save_point(paths: &Paths, name: &str, u: &Usage) -> bool {
                 "INFO",
                 &format!("usage {name}: newer numbers of its account saved to the cache"),
             );
+            export(
+                paths,
+                cfg,
+                name,
+                &record,
+                crate::usage_export::Source::Remote,
+            );
             true
         }
         Err(e) => {
@@ -1247,7 +1254,12 @@ pub fn save_point(paths: &Paths, name: &str, u: &Usage) -> bool {
 /// so a later `mcc usage` without `--all` shows it with its age. An
 /// unavailable result leaves that profile's cache as it was. Best effort: a
 /// failed write is logged, never an error.
-pub fn save_to_cache(paths: &Paths, targets: &[Target], all: &[Usage]) {
+pub fn save_to_cache(
+    paths: &Paths,
+    cfg: &crate::config::Config,
+    targets: &[Target],
+    all: &[Usage],
+) {
     let now = Utc::now();
     for (t, u) in targets.iter().zip(all) {
         let Some(record) = cache_record(&t.name, u, now) else {
@@ -1255,12 +1267,40 @@ pub fn save_to_cache(paths: &Paths, targets: &[Target], all: &[Usage]) {
         };
         let path = paths.profile_state_dir(&t.name).join(USAGE_FILE);
         match crate::commands::statusline::write_json(&path, &record) {
-            Ok(()) => crate::log::write("INFO", &format!("usage {}: saved to the cache", t.name)),
+            Ok(()) => {
+                crate::log::write("INFO", &format!("usage {}: saved to the cache", t.name));
+                if !t.api_key {
+                    export(
+                        paths,
+                        cfg,
+                        &t.name,
+                        &record,
+                        crate::usage_export::Source::Live,
+                    );
+                }
+            }
             Err(e) => crate::log::write(
                 "WARN",
                 &format!("usage {}: not saved to the cache: {e:#}", t.name),
             ),
         }
+    }
+}
+
+/// Write `name`'s usage export (#152) from the cache `record` just saved;
+/// a failure is logged, never an error.
+fn export(
+    paths: &Paths,
+    cfg: &crate::config::Config,
+    name: &str,
+    record: &Value,
+    source: crate::usage_export::Source,
+) {
+    if let Err(e) = crate::usage_export::write(paths, cfg, name, record, source, Utc::now()) {
+        crate::log::write(
+            "WARN",
+            &format!("usage {name}: usage export not written: {e:#}"),
+        );
     }
 }
 
@@ -1286,7 +1326,7 @@ fn cache_record(name: &str, u: &Usage, now: DateTime<Utc>) -> Option<Value> {
 
 /// A time as Claude Code's status line gives it (epoch seconds) or as an
 /// RFC 3339 string.
-fn timestamp(v: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn timestamp(v: &Value) -> Option<DateTime<Utc>> {
     match v {
         Value::Number(n) => DateTime::from_timestamp(n.as_f64()? as i64, 0),
         Value::String(s) => DateTime::parse_from_rfc3339(s)

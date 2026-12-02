@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- A usage export for other apps: `~/.mcc/share/usage/<alias>.json` (`default.json` for `~/.claude`), schema `mcc-usage/1`, written wherever mcc saves a profile's usage cache: by the `mcc statusline` shim on every refresh (`source: "statusline"`), `mcc usage --all` (`"live"`) and the `mcc usage --remote` merge (`"remote"`). Each file has the account's identifiers (`account_uuid`, `org_uuid`, `org_type`, from `[profiles.<alias>.account]`, else the profile's `.claude.json`; for the default profile, `~/.claude.json`; `null` when unknown), `measured_at` and `written_at` in ISO-8601 UTC, and the `five_hour` and `seven_day` windows (`used_percentage`, `resets_at`), `null` once reset. It never holds an email, a token or anything from `.credentials.json` or the Keychain. Files are written atomically, `0644` in a `0755` folder; `mcc delete` removes a profile's file, `mcc rename` moves it, and `mcc default` removes those of the profiles whose account it changed. API-key profiles and Devin get none. The README documents it as a public, additive-only contract, with the JSON Schema in [`docs/mcc-usage-1.schema.json`](docs/mcc-usage-1.schema.json). ([#152](https://github.com/luongnv89/mcc/issues/152))
+
 ## [0.14.0] - 2026-12-02
 
 mcc can now sync two profiles with each other: `mcc sync ALIAS --with PEER` copies what changed in one since their last pair sync to the other, both ways, keeps changes made in both as conflicts, and never touches the default or any other profile. `mcc usage` got faster by reading only this machine's accounts unless you pass `--remote`, so anything that reads the `machines` key of `mcc usage --json-v2` (the Herdr plugin, for one) now needs `--remote`. On macOS, the login warning of `mcc usage` and of status lines now follows the Keychain login Claude Code really uses, and a profile whose login failed here keeps saying so even when its row shows another machine's numbers.

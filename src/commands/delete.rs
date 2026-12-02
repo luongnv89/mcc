@@ -252,6 +252,15 @@ pub fn run(paths: &Paths, cfg: &mut Config, args: &DeleteArgs) -> Result<()> {
             paths.display(&state)
         ));
     }
+    // Its usage export (#152), so other apps stop showing it.
+    let export = crate::usage_export::path(paths, alias);
+    if let Err(e) = fsutil::remove_any(&export) {
+        warnings += 1;
+        ui::warn(&format!(
+            "could not remove {}: {e:#}",
+            paths.display(&export)
+        ));
+    }
 
     let step = steps.start("Update registry");
     let registered = cfg.profiles.remove(alias).is_some();

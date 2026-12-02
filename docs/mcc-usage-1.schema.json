@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/luongnv89/mcc/blob/main/docs/mcc-usage-1.schema.json",
+  "title": "mcc usage export, schema mcc-usage/1",
+  "description": "One Claude Code profile's 5-hour and weekly usage, as mcc writes it to ~/.mcc/share/usage/<alias>.json. Fields are only ever added: a reader must ignore fields it doesn't know. A change that breaks readers gets a new schema major (mcc-usage/2). The file never holds an email, a token or anything from .credentials.json or the Keychain.",
+  "type": "object",
+  "required": [
+    "schema",
+    "alias",
+    "account_uuid",
+    "org_uuid",
+    "org_type",
+    "measured_at",
+    "written_at",
+    "source",
+    "five_hour",
+    "seven_day"
+  ],
+  "properties": {
+    "schema": {
+      "description": "The schema of this file: mcc-usage/1.",
+      "const": "mcc-usage/1"
+    },
+    "alias": {
+      "description": "The mcc profile name; default for ~/.claude. Same as the file name without .json.",
+      "type": "string",
+      "minLength": 1
+    },
+    "account_uuid": {
+      "description": "The Claude account's UUID (Claude Code's accountUuid), or null when unknown.",
+      "type": ["string", "null"]
+    },
+    "org_uuid": {
+      "description": "The organization's UUID (Claude Code's organizationUuid), or null when unknown. A personal plan has one too.",
+      "type": ["string", "null"]
+    },
+    "org_type": {
+      "description": "Claude Code's organizationType, such as claude_max or claude_team, or null when unknown.",
+      "type": ["string", "null"]
+    },
+    "measured_at": {
+      "description": "When the numbers were observed: the status line's refresh, the live lookup, or the other machine's time for source remote.",
+      "$ref": "#/$defs/time"
+    },
+    "written_at": {
+      "description": "When mcc wrote this file.",
+      "$ref": "#/$defs/time"
+    },
+    "source": {
+      "description": "Which writer produced the numbers: statusline (Claude Code's status line, through the mcc statusline shim), live (mcc usage --all), remote (newer numbers of the same account from another machine, mcc usage --remote).",
+      "enum": ["statusline", "live", "remote"]
+    },
+    "five_hour": {
+      "description": "The 5-hour window, or null when there is none or it had reset when the file was written.",
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/window" }]
+    },
+    "seven_day": {
+      "description": "The weekly window, or null when there is none or it had reset when the file was written.",
+      "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/window" }]
+    }
+  },
+  "$defs": {
+    "time": {
+      "description": "An ISO-8601 time in UTC, such as 2026-12-02T20:10:29Z.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$"
+    },
+    "window": {
+      "type": "object",
+      "required": ["used_percentage", "resets_at"],
+      "properties": {
+        "used_percentage": {
+          "description": "Percent of the window used, as Claude Code reports it.",
+          "type": "number",
+          "minimum": 0
+        },
+        "resets_at": {
+          "description": "When the window resets, or null when Claude Code didn't say.",
+          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/time" }]
+        }
+      }
+    }
+  }
+}
