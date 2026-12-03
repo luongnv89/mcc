@@ -1066,16 +1066,19 @@ fn write_switched(paths: &Paths, alias: &str, now: DateTime<Utc>) -> Result<()> 
 // they are not the old account's: the shim keeps the old account's
 // windows as its export had them at the switch. While the old weekly
 // window is still current, every reading of the old account carries its
-// `resets_at`; a reading whose weekly `resets_at` is another (more than
-// [`SAME_WINDOW`] apart; and its 5-hour one too while the old 5-hour window
-// is current) is not the old account's. Such a reading from a session
+// `resets_at`; a reading whose weekly window is current too (its
+// `resets_at` still ahead) and another (more than [`SAME_WINDOW`] apart;
+// and its 5-hour one too while the old 5-hour window is current) is not the
+// old account's. A reading whose weekly window has already reset proves
+// nothing: a session idle since before the old account's last weekly reset
+// still carries that past `resets_at`. Such a reading from a session
 // started after the switch before this one ([`ShimSwitch::since`]), when
 // the profile was on the old account, is the new account's, and is
 // written. The first reading after `/login` (its last response was still
 // the old account's) is held back; the next one, after a response from
 // the new account, is written. Anything else stays held back: the old
-// windows unknown or no longer current, a reading without a weekly window,
-// a switch mcc made, or a session older than the switch before.
+// windows unknown or no longer current, a reading without a current weekly
+// window, a switch mcc made, or a session older than the switch before.
 
 /// In a profile's state dir (private): the account the shim last saw the
 /// state file name, and the switch it recorded when that account replaced
@@ -1207,7 +1210,8 @@ fn note_account(paths: &Paths, alias: &str, identity: &Identity, now: DateTime<U
 /// before `alias`'s last switch at `switched`, can only be the new
 /// account's (see above): that switch is one the shim recorded, the session
 /// started after the one before it, and the reading's windows are not the
-/// old account's current ones.
+/// old account's current ones, its weekly window being current too (a
+/// weekly `resets_at` already past, from a stale reading, proves nothing).
 fn after_login(
     paths: &Paths,
     alias: &str,
@@ -1240,7 +1244,8 @@ fn after_login(
     let old = |r: &Option<String>| r.as_deref().and_then(time).filter(|t| *t > now);
     let reset = |key: &str| record_point(record, key).and_then(|p| p.resets_at);
     let apart = |a: DateTime<Utc>, b: DateTime<Utc>| (a - b).abs() >= SAME_WINDOW;
-    let (Some(old7), Some(new7)) = (old(&s.seven_day_resets_at), reset("seven_day")) else {
+    let new7 = reset("seven_day").filter(|t| *t > now);
+    let (Some(old7), Some(new7)) = (old(&s.seven_day_resets_at), new7) else {
         return false;
     };
     let five_apart = match (old(&s.five_hour_resets_at), reset("five_hour")) {
@@ -1997,6 +2002,9 @@ mod tests {
         // No weekly window: can't tell, held.
         let no_week = json!({"five_hour": {"used_percentage": 1, "resets_at": b5.timestamp()}});
         assert!(held(&no_week, now));
+        // A stale reading whose weekly window has already reset (a session
+        // idle since before A's last weekly reset): proves nothing, held.
+        assert!(held(&reading(now, b5, now - h(1)), now));
         // Neither window is A's: the new account's, written.
         assert!(!held(&reading(now, b5, b7), now));
         // ...also once A's 5-hour window is over (the weekly one decides).
