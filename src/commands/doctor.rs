@@ -585,8 +585,9 @@ fn check_profile(d: &mut Doctor, name: &str, p: &Profile) {
     check_share(d, name, p);
     check_leftovers(d, name, p);
     check_drift(d, name, p);
-    let shim = check_statusline(d, name, p);
-    if usage_export::exported(d.paths, d.cfg, name) {
+    if let Some(shim) = check_statusline(d, name, p)
+        && usage_export::exported(d.paths, d.cfg, name)
+    {
         check_usage_export(d, name, &p.dir, &shim);
     }
 }
@@ -1208,17 +1209,18 @@ enum Shim {
 /// default's settings through `mcc sync` when the default has it, else
 /// with `mcc statusline install --all-profiles` (#155) for a subscription
 /// profile (an API-key one gets it from `mcc add`, in its overlay). Not
-/// when its overlay sets a statusLine of its own.
-fn check_statusline(d: &mut Doctor, name: &str, p: &Profile) -> Shim {
+/// when its overlay sets a statusLine of its own. `None` (no finding, as
+/// before) for an API-key profile when the default has no shim: it has no
+/// usage export either.
+fn check_statusline(d: &mut Doctor, name: &str, p: &Profile) -> Option<Shim> {
     let in_default = statusline::shim_set_in(&d.paths.default_dir.join("settings.json"));
     if !in_default && p.is_api_key() {
-        // No finding, as before; API-key profiles have no usage export.
-        return Shim::Missing(String::new());
+        return None;
     }
     let settings = p.dir.join("settings.json");
     if statusline::shim_set_in(&settings) {
         d.push("statusline", Level::Ok, "the mcc statusline is set".into());
-        return Shim::Set;
+        return Some(Shim::Set);
     }
     let overlaid = copy::settings_overlay(p.settings.as_ref(), &p.dir)
         .ok()
@@ -1230,10 +1232,10 @@ fn check_statusline(d: &mut Doctor, name: &str, p: &Profile) -> Shim {
             Level::Ok,
             "the profile's settings overlay sets its own statusLine".into(),
         );
-        return Shim::Own;
+        return Some(Shim::Own);
     }
     if !in_default {
-        return shim_missing(d, &settings);
+        return Some(shim_missing(d, &settings));
     }
     let excluded = d.cfg.sync.exclude.iter().any(|g| g == "settings");
     let conflict = !excluded && settings_conflict(d, &p.dir);
@@ -1258,7 +1260,7 @@ fn check_statusline(d: &mut Doctor, name: &str, p: &Profile) -> Shim {
         ),
         fix.clone(),
     );
-    Shim::Missing(fix)
+    Some(Shim::Missing(fix))
 }
 
 /// The shim is in neither the default's settings nor this subscription
@@ -1382,10 +1384,12 @@ fn check_usage_export(d: &mut Doctor, alias: &str, dir: &Path, shim: &Shim) {
                 Level::Ok,
                 format!(
                     "no usage export yet ({shown}): {}",
-                    if *shim == Shim::Set {
-                        "the status line writes it in the profile's next session"
-                    } else {
-                        "`mcc usage --all` writes it, or the status line once it is set"
+                    match shim {
+                        Shim::Set => "the status line writes it in the profile's next session",
+                        Shim::Missing(_) => {
+                            "`mcc usage --all` writes it, or the status line once it is set"
+                        }
+                        Shim::Declined | Shim::Own => "`mcc usage --all` writes it",
                     }
                 ),
             ),
@@ -1435,12 +1439,21 @@ fn valid_export(bytes: &[u8], alias: &str) -> Option<(ExportSeen, DateTime<Utc>)
     Some((e, measured))
 }
 
+/// How the export's `source` is shown: a value a later mcc adds as itself
+/// when it looks like one (a short lowercase word), else "source unknown".
 fn source_name(s: &str) -> String {
     match s {
         "statusline" => "by the status line".into(),
         "live" => "by `mcc usage --all`".into(),
         "remote" => "by `mcc usage --remote`".into(),
-        other if !super::has_control(other) => format!("source \"{other}\""),
+        other
+            if (1..=32).contains(&other.len())
+                && other
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') =>
+        {
+            format!("source \"{other}\"")
+        }
         _ => "source unknown".into(),
     }
 }
@@ -1656,6 +1669,9 @@ export CLAUDE_CONFIG_DIR=$HOME/.claude-work
         let (e, _) = valid_export(later.as_bytes(), "w").unwrap();
         assert_eq!(source_name(&e.source), "source \"cloud\"");
         assert!(!e.identified());
+        for odd in ["", "Cloud", "a b", "x\u{202e}y", &"a".repeat(33)] {
+            assert_eq!(source_name(odd), "source unknown", "{odd:?}");
+        }
     }
 
     #[test]

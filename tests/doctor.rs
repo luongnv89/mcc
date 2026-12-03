@@ -1227,6 +1227,31 @@ fn an_invalid_export_is_a_warning() {
 }
 
 #[test]
+fn an_overlay_statusline_gets_a_fix_that_works_for_it() {
+    let sb = healthy_with_exports();
+    sb.write(
+        ".mcc/profiles/work/settings.mcc.json",
+        r#"{"statusLine":{"type":"command","command":"echo work"}}"#,
+    );
+    sb.write(
+        ".mcc/profiles/work/settings.json",
+        r#"{"statusLine":{"type":"command","command":"echo work"}}"#,
+    );
+    seed_export(&sb, "work", 2 * 86400, true);
+    sb.write(".mcc/profiles/work/history.jsonl", "{}\n");
+    let all = findings(&sb, &[]);
+    assert_eq!(one(&all, Some("work"), "statusline")["status"], "ok");
+    let f = one(&all, Some("work"), "usage_export");
+    assert_eq!(f["status"], "warn", "{f}");
+    let fix = f["fix"].as_str().unwrap();
+    assert!(
+        fix.starts_with("the profile's settings overlay sets its own statusLine"),
+        "{fix}"
+    );
+    assert!(fix.contains("run `mcc usage --all`"), "{fix}");
+}
+
+#[test]
 fn api_key_profiles_get_no_export_check() {
     let sb = healthy_with_exports();
     sb.mcc()
@@ -1238,6 +1263,17 @@ fn api_key_profiles_get_no_export_check() {
     assert!(of(&all, Some("api"), "usage_export").is_empty(), "{all:#?}");
     // Its shim is in its overlay (`mcc add`), as before.
     assert_eq!(one(&all, Some("api"), "statusline")["status"], "ok");
+
+    // Without the shim in the default, an API-key profile gets no finding.
+    let sb = healthy();
+    sb.mcc()
+        .args(["add", "api", "--fresh", "--api-key-stdin", "-y"])
+        .write_stdin("sk-ant-test-doctor\n")
+        .assert()
+        .success();
+    let all = findings(&sb, &[]);
+    assert!(of(&all, Some("api"), "statusline").is_empty(), "{all:#?}");
+    assert!(of(&all, Some("api"), "usage_export").is_empty(), "{all:#?}");
 
     // An API-key default profile has no export either, nor the shim check.
     let sb = healthy();
@@ -1283,12 +1319,48 @@ fn the_export_check_never_prints_identifiers_or_emails() {
     }
 }
 
+/// Every file under `~/.mcc` but the log, with its contents.
+fn mcc_tree(sb: &Sandbox) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let root = sb.path(".mcc");
+    let mut files = Vec::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = e.path();
+            if p.starts_with(root.join("logs")) {
+                continue;
+            }
+            if e.file_type().unwrap().is_dir() {
+                dirs.push(p);
+            } else {
+                let bytes = std::fs::read(&p).unwrap_or_default();
+                files.push((p, bytes));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
 #[test]
 fn the_export_check_writes_nothing() {
+    // Warnings for the missing shim and a missing export (the default was
+    // just used): nothing written, no export folder made.
     let sb = healthy();
-    let o = doctor(&sb, &["--json"]);
-    assert!(o.status.success(), "{}", out(&o.stderr));
+    let before = mcc_tree(&sb);
+    for args in [&[][..], &["--json"]] {
+        let o = doctor(&sb, args);
+        assert!(o.status.success(), "{}", out(&o.stderr));
+    }
+    assert_eq!(mcc_tree(&sb), before);
     assert!(!sb.exists(".mcc/share"), "doctor created the export folder");
+    // A stale export of a used profile: left as it was.
+    seed_export(&sb, "work", 2 * 86400, true);
+    sb.write(".mcc/profiles/work/history.jsonl", "{}\n");
+    let before = mcc_tree(&sb);
+    let all = findings(&sb, &[]);
+    assert_eq!(one(&all, Some("work"), "usage_export")["status"], "warn");
+    assert_eq!(mcc_tree(&sb), before);
     let sb = healthy_with_exports();
     let before = sb.read(".mcc/share/usage/work.json");
     doctor(&sb, &[]);
