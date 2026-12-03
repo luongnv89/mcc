@@ -407,7 +407,8 @@ fn parse_state(bytes: &[u8]) -> StateRead {
 
 /// Whether `alias` has an export: the default profile and registered
 /// profiles, unless Claude Code uses an API key there (no rate limits).
-fn exported(paths: &Paths, cfg: &Config, alias: &str) -> bool {
+/// `mcc doctor` reports the export's health for these (#155).
+pub(crate) fn exported(paths: &Paths, cfg: &Config, alias: &str) -> bool {
     match cfg.profiles.get(alias) {
         Some(p) => !p.is_api_key(),
         None => {
