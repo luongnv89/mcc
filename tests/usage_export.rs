@@ -239,7 +239,7 @@ fn the_state_files_login_wins_and_the_record_only_fills_its_gaps() {
         ".mcc/profiles/work/.claude.json",
         r#"{"oauthAccount":{"emailAddress":"fake@example.com","accountUuid":"acc-now","organizationUuid":"org-now","organizationType":"claude_team"}}"#,
     );
-    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    after_switch(&sb);
     assert_eq!(export(&sb, "work")["account_uuid"], "acc-now");
     sb.write(
         ".mcc/profiles/work/.claude.json",
@@ -289,15 +289,27 @@ fn a_login_since_the_last_export_shows_whatever_the_file_times_say() {
     assert_eq!(before.len(), after.len());
     sb.write(state, &after);
     set_mtime(&sb, state, mtime - Duration::from_secs(3600));
-    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    after_switch(&sb);
     let w = export(&sb, "work");
     assert_eq!(w["account_uuid"], "acc-next");
     assert_eq!(w["org_uuid"], "org-next");
     // And changed again within the same second: read again.
     sb.write(state, &before);
     set_mtime(&sb, state, mtime - Duration::from_secs(3600));
-    render(&sb, Some(".mcc/profiles/work"), &status(), "022");
+    after_switch(&sb);
     assert_eq!(export(&sb, "work")["account_uuid"], "acc-work");
+}
+
+/// `work`'s state file names another account: a session from before is
+/// held back, which records the switch (#160), then a session started
+/// after it writes the new account's numbers.
+fn after_switch(sb: &Sandbox) {
+    let exported = sb.read(&export_rel("work"));
+    render(sb, Some(".mcc/profiles/work"), &status(), "022");
+    assert_eq!(sb.read(&export_rel("work")), exported, "an older session");
+    assert!(sb.exists(".mcc/state/work/account-switched-at"));
+    backdate_switch(sb, "work");
+    render(sb, Some(".mcc/profiles/work"), &status(), "022");
 }
 
 #[test]
@@ -887,6 +899,173 @@ fn a_session_started_after_a_switch_long_ago_still_writes() {
     );
     render(&sb, None, &long, "022");
     assert!(!sb.exists(&export_rel("default")));
+}
+
+// ---- account switches without `mcc default` (#160) ---------------------------
+
+/// `work`'s state file before (`sandbox()`) and after a sign-in to another
+/// account.
+const WORK_A: &str = r#"{"oauthAccount":{"emailAddress":"fake@example.com","accountUuid":"acc-work","organizationUuid":"org-work","organizationType":"claude_team"}}"#;
+const WORK_B: &str = r#"{"oauthAccount":{"emailAddress":"other@example.com","accountUuid":"acc-other","organizationUuid":"org-other","organizationType":"claude_max"}}"#;
+
+const WORK: Option<&str> = Some(".mcc/profiles/work");
+
+/// Windows of the old account (`a`) and of the new one (`b`), as epoch
+/// seconds: (5-hour reset, weekly reset).
+fn windows() -> ((i64, i64), (i64, i64)) {
+    let now = chrono::Utc::now().timestamp();
+    (
+        (now + 2 * 3600, now + 3 * 86400),
+        (now + 4 * 3600, now + 5 * 86400),
+    )
+}
+
+/// `work` exports the old account's numbers, then a session of it runs
+/// `/login` to another account: Claude Code rewrites its state file.
+fn login_in_session(sb: &Sandbox, (a5, a7): (i64, i64)) {
+    render(sb, WORK, &status_of((30.0, a5), (50.0, a7)), "022");
+    assert_eq!(export(sb, "work")["account_uuid"], "acc-work");
+    assert!(!sb.exists(".mcc/state/work/account-switched-at"));
+    sb.write(".mcc/profiles/work/.claude.json", WORK_B);
+}
+
+#[test]
+fn an_in_session_login_never_puts_the_old_accounts_numbers_under_the_new_identity() {
+    let sb = sandbox();
+    let ((a5, a7), (b5, b7)) = windows();
+    login_in_session(&sb, (a5, a7));
+
+    // A session still on the old account (or the `/login` session itself,
+    // whose last response was the old account's): the switch is recorded,
+    // and nothing is written under the new identity, export or cache.
+    render(&sb, WORK, &status_of((35.0, a5), (52.0, a7)), "022");
+    let switched = sb.read(".mcc/state/work/account-switched-at");
+    let e = export(&sb, "work");
+    assert_eq!(e["account_uuid"], "acc-work");
+    assert_eq!(e["five_hour"]["used_percentage"], 30.0);
+    let cache = json(sb.read(".mcc/state/work/usage.json").as_bytes());
+    assert_eq!(cache["account_uuid"], "acc-work");
+    assert_eq!(cache["five_hour"]["used_percentage"], 30.0);
+    // Its next refreshes are held back too, and don't move the switch.
+    render(&sb, WORK, &status_of((36.0, a5), (53.0, a7)), "022");
+    assert_eq!(export(&sb, "work")["account_uuid"], "acc-work");
+    assert_eq!(sb.read(".mcc/state/work/account-switched-at"), switched);
+
+    // The `/login` session after a response from the new account: its
+    // windows can't be the old account's, so it is written, under the new
+    // identity.
+    render(&sb, WORK, &status_of((5.0, b5), (10.0, b7)), "022");
+    let e = export(&sb, "work");
+    assert_eq!(e["account_uuid"], "acc-other");
+    assert_eq!(e["org_uuid"], "org-other");
+    assert_eq!(e["five_hour"]["used_percentage"], 5.0);
+    assert_eq!(e["seven_day"]["used_percentage"], 10.0);
+    // The old session again: still held back, the new numbers stay.
+    render(&sb, WORK, &status_of((37.0, a5), (54.0, a7)), "022");
+    let e = export(&sb, "work");
+    assert_eq!(e["account_uuid"], "acc-other");
+    assert_eq!(e["five_hour"]["used_percentage"], 5.0);
+    let cache = json(sb.read(".mcc/state/work/usage.json").as_bytes());
+    assert_eq!(cache["account_uuid"], "acc-other");
+    assert_eq!(cache["five_hour"]["used_percentage"], 5.0);
+    assert_eq!(sb.read(".mcc/state/work/account-switched-at"), switched);
+
+    // A session started after the switch writes freely.
+    backdate_switch(&sb, "work");
+    render(&sb, WORK, &status_of((6.0, b5), (11.0, b7)), "022");
+    assert_eq!(export(&sb, "work")["five_hour"]["used_percentage"], 6.0);
+    assert_no_secrets(&sb);
+}
+
+#[test]
+fn the_ten_minute_merge_rule_still_holds_after_an_in_session_login() {
+    // #153 after #160: the new account's numbers merge as before; stored
+    // ones win only while at most 10 minutes older.
+    let sb = sandbox();
+    let ((a5, a7), (b5, b7)) = windows();
+    login_in_session(&sb, (a5, a7));
+    render(&sb, WORK, &status_of((40.0, b5), (10.0, b7)), "022");
+    assert_eq!(export(&sb, "work")["account_uuid"], "acc-other");
+    // Lower numbers in the same window: the higher stay.
+    render(&sb, WORK, &status_of((35.0, b5), (10.0, b7)), "022");
+    assert_eq!(export(&sb, "work")["five_hour"]["used_percentage"], 40.0);
+    // Stored 11 minutes ago: they no longer win.
+    let eleven = common::rfc3339_in(-660);
+    let mut e = export(&sb, "work");
+    e["measured_at"] = json!(eleven);
+    sb.write(&export_rel("work"), &e.to_string());
+    let mut cache = json(sb.read(".mcc/state/work/usage.json").as_bytes());
+    cache["updated_at"] = json!(eleven);
+    sb.write(".mcc/state/work/usage.json", &cache.to_string());
+    render(&sb, WORK, &status_of((35.0, b5), (10.0, b7)), "022");
+    let e = export(&sb, "work");
+    assert_eq!(e["account_uuid"], "acc-other");
+    assert_eq!(e["five_hour"]["used_percentage"], 35.0);
+}
+
+/// `mcc login work`, Claude Code signing it in to the account in `state`.
+fn mcc_login_work(sb: &Sandbox, state: &str) -> std::process::Output {
+    sb.seed_login(
+        ".mcc/profiles/work",
+        "tok-work-b2",
+        now_ms() + HOUR_MS,
+        now_ms() + common::DAY_MS,
+    );
+    let renewed = common::oauth_blob_with_deadline(
+        "tok-renewed-c3",
+        now_ms() + 8 * HOUR_MS,
+        Some(now_ms() + 30 * common::DAY_MS),
+    );
+    sb.mcc()
+        .env("FAKE_LOGIN_CREDS", &renewed)
+        .env("FAKE_LOGIN_STATE", state)
+        .args(["login", "work"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn mcc_login_onto_another_account_holds_older_sessions_back() {
+    let sb = sandbox();
+    let ((a5, a7), (b5, b7)) = windows();
+    render(&sb, WORK, &status_of((30.0, a5), (50.0, a7)), "022");
+    assert!(sb.exists(&export_rel("work")));
+    let o = mcc_login_work(&sb, WORK_B);
+    // Still a failure, as before #160...
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    // ...that records the switch and drops the old account's numbers.
+    assert!(sb.exists(".mcc/state/work/account-switched-at"));
+    assert!(!sb.exists(&export_rel("work")));
+    assert!(!sb.exists(".mcc/state/work/usage.json"));
+
+    // A session from before (this test's): nothing written, whatever its
+    // numbers, since mcc made this switch, not a `/login` in a session.
+    render(&sb, WORK, &status_of((35.0, a5), (52.0, a7)), "022");
+    render(&sb, WORK, &status_of((5.0, b5), (10.0, b7)), "022");
+    assert!(!sb.exists(&export_rel("work")));
+    assert!(!sb.exists(".mcc/state/work/usage.json"));
+
+    // A session started after it writes the new account's.
+    backdate_switch(&sb, "work");
+    render(&sb, WORK, &status_of((5.0, b5), (10.0, b7)), "022");
+    assert_eq!(export(&sb, "work")["account_uuid"], "acc-other");
+    assert_no_secrets(&sb);
+}
+
+#[test]
+fn mcc_login_to_the_same_account_records_no_switch() {
+    let sb = sandbox();
+    let ((a5, a7), _) = windows();
+    render(&sb, WORK, &status_of((30.0, a5), (50.0, a7)), "022");
+    let o = mcc_login_work(&sb, WORK_A);
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    assert!(!sb.exists(".mcc/state/work/account-switched-at"));
+    assert_eq!(export(&sb, "work")["account_uuid"], "acc-work");
+    // Sessions from before keep writing.
+    render(&sb, WORK, &status_of((33.0, a5), (51.0, a7)), "022");
+    let e = export(&sb, "work");
+    assert_eq!(e["account_uuid"], "acc-work");
+    assert_eq!(e["five_hour"]["used_percentage"], 33.0);
 }
 
 #[test]

@@ -16,7 +16,10 @@
 //! unreadable after; only a sign-in with no deadline before or after succeeds
 //! with the expiry unknown. Signing in to another account or
 //! organization than before is a failure too, as is a session-sharing profile
-//! that ends up sharing across organizations.
+//! that ends up sharing across organizations. Any sign-in that leaves the
+//! profile on an account not provably the one before is recorded as an
+//! account switch, as `mcc default` records one (#160), so the status-line
+//! shim exports nothing for sessions started before it.
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -122,6 +125,16 @@ fn sign_in(
     claude::CHILD_RUNNING.store(true, Ordering::SeqCst);
     let status = cmd.status();
     claude::CHILD_RUNNING.store(false, Ordering::SeqCst);
+    // Whatever comes next (a failure, Ctrl+C, the check below): a sign-in
+    // that left the profile on another account is an account switch, as
+    // `mcc default` records one (#160). Sessions started before it may
+    // still report the old account's numbers, so the status-line shim
+    // writes nothing for them; the old account's usage export and cache go.
+    let account_after = metrics::account_info(&t.state_json);
+    if !same_account(account_before.as_ref(), account_after.as_ref()) {
+        crate::log::write("INFO", &format!("login {name}: account switch recorded"));
+        super::default::forget_account_state(paths, name, "login");
+    }
     check_interrupted(status.as_ref().ok())?;
     let status = status.with_context(|| format!("running {} auth login", bin.display()))?;
     if !status.success() {
@@ -136,7 +149,6 @@ fn sign_in(
         .into());
     }
 
-    let account_after = metrics::account_info(&t.state_json);
     check_account(cfg, t, account_before.as_ref(), account_after.as_ref())?;
     let after = usage::read_login_times(&t.config_dir, t.is_default, AccessExpiry::Skip);
     judge(
@@ -292,6 +304,21 @@ fn switched(before: Option<&Account>, after: Option<&Account>) -> bool {
     match (before, after) {
         (Some(b), Some(a)) if !b.is_anonymous() && !a.is_anonymous() => {
             !b.same_login(a) || b.org_match(a) == OrgMatch::Different
+        }
+        _ => false,
+    }
+}
+
+/// Whether the login after a sign-in is provably the one before: the same
+/// login in the same organization, both known (or no account either side,
+/// which changed nothing). Unlike [`switched`], whatever can't be told
+/// apart counts as another account: this decides whether older sessions'
+/// numbers may still be exported (#160), where a doubt must hold them back.
+fn same_account(before: Option<&Account>, after: Option<&Account>) -> bool {
+    match (before, after) {
+        (None, None) => true,
+        (Some(b), Some(a)) if !b.is_anonymous() && !a.is_anonymous() => {
+            b.same_login(a) && b.org_match(a) == OrgMatch::Same
         }
         _ => false,
     }
@@ -578,6 +605,32 @@ mod tests {
         assert!(!switched(None, Some(&a)));
         assert!(!switched(Some(&a), None));
         assert!(!switched(Some(&Account::default()), Some(&a)));
+    }
+
+    #[test]
+    fn only_a_provably_unchanged_login_is_the_same_account() {
+        let a = account("a@x.com", Some("org-1"));
+        // The same login and organization: no switch.
+        assert!(same_account(
+            Some(&a),
+            Some(&account("A@x.com", Some("org-1")))
+        ));
+        // No account either side: nothing changed.
+        assert!(same_account(None, None));
+        // Another login or organization: a switch.
+        assert!(!same_account(
+            Some(&a),
+            Some(&account("b@x.com", Some("org-1")))
+        ));
+        assert!(!same_account(
+            Some(&a),
+            Some(&account("a@x.com", Some("org-2")))
+        ));
+        // Unknown on one side, unlike `switched`: a switch, in doubt.
+        assert!(!same_account(None, Some(&a)));
+        assert!(!same_account(Some(&a), None));
+        assert!(!same_account(Some(&Account::default()), Some(&a)));
+        assert!(!switched(None, Some(&a)));
     }
 
     #[test]

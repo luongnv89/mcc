@@ -19,8 +19,10 @@
 //! from the very file read, once it has been still for 2 seconds) differs
 //! from the one remembered in `state/<alias>/export-identity.json`, and
 //! read once for both its cache record and its export; then one atomic
-//! write. After `mcc default` changed a profile's account, the shim
-//! also checks when the session started ([`predates_switch`]). It never
+//! write. After a profile's account changed (`mcc default`, `mcc login`,
+//! or an in-session `/login` the shim itself notices: [`note_account`],
+//! #160), the shim also checks when the session started
+//! ([`predates_switch`]). It never
 //! logs, and the callers ignore its errors. Whenever the identity is in
 //! doubt, no export is written: the one there stays. So a session whose
 //! `CLAUDE_CONFIG_DIR` is set to the default dir gets none (its cache
@@ -54,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -244,11 +246,12 @@ struct Remembered {
 /// With `remember` (the shim), a state file whose fingerprint is the one
 /// [`IDENTITY_FILE`] recorded is not parsed again.
 fn identity(paths: &Paths, cfg: &Config, alias: &str, remember: bool) -> Option<Identity> {
-    identity_with(paths, cfg, alias, remember, &SystemTime::now, &mut || {})
+    identity_with(paths, cfg, alias, remember, &SystemTime::now, &mut || {}).map(|(i, _)| i)
 }
 
 /// [`identity`], with the clock and a hook run between reading the state
-/// file and remembering it, for the tests.
+/// file and remembering it, for the tests. Also says whether the state
+/// file named an account (`false`: the identity is the record's).
 fn identity_with(
     paths: &Paths,
     cfg: &Config,
@@ -256,7 +259,7 @@ fn identity_with(
     remember: bool,
     now: &dyn Fn() -> SystemTime,
     after_read: &mut dyn FnMut(),
-) -> Option<Identity> {
+) -> Option<(Identity, bool)> {
     let (recorded, state_json) = if alias == DEFAULT_PROFILE {
         (None, paths.default_json.clone())
     } else {
@@ -268,10 +271,12 @@ fn identity_with(
     let of_record = || recorded.as_ref().map(Identity::of).unwrap_or_default();
     let memo = paths.profile_state_dir(alias).join(IDENTITY_FILE);
     if remember && let Some(r) = remembered(&memo, &state_json, now()) {
-        return Some(r.account.unwrap_or_else(of_record));
+        let named = r.account.is_some();
+        return Some((r.account.unwrap_or_else(of_record), named));
     }
     let (read, fingerprint) = read_state(&state_json)?;
     after_read();
+    let named = matches!(read, StateRead::Account(_));
     let (identity, keep) = match read {
         StateRead::Account(a) => {
             let complete =
@@ -305,7 +310,7 @@ fn identity_with(
             }
         }
     }
-    Some(identity)
+    Some((identity, named))
 }
 
 /// What [`IDENTITY_FILE`] remembers of `state_json`, when that file's
@@ -479,11 +484,25 @@ pub enum Guard<'a> {
 /// both its cache record ([`MeasuredBy`]) and its export
 /// ([`write_for_session`]): `None` when `alias` has no export
 /// ([`exported`]) or its identity is in doubt. The identity
-/// [`IDENTITY_FILE`] remembers is reused.
-pub fn session_identity(paths: &Paths, cfg: &Config, alias: &str) -> Option<Identity> {
-    exported(paths, cfg, alias)
-        .then(|| identity(paths, cfg, alias, true))
-        .flatten()
+/// [`IDENTITY_FILE`] remembers is reused. When the state file names
+/// another account than the one the shim saw last, that is an in-session
+/// `/login` (or any sign-in mcc didn't make): it is recorded as an account
+/// switch at `now` ([`note_account`], #160), before the caller checks
+/// [`predates_switch`].
+pub fn session_identity(
+    paths: &Paths,
+    cfg: &Config,
+    alias: &str,
+    now: DateTime<Utc>,
+) -> Option<Identity> {
+    if !exported(paths, cfg, alias) {
+        return None;
+    }
+    let (identity, named) = identity_with(paths, cfg, alias, true, &SystemTime::now, &mut || {})?;
+    if named {
+        note_account(paths, alias, &identity, now);
+    }
+    Some(identity)
 }
 
 /// The shim's export of `alias`, from the cache `record` it just wrote,
@@ -1006,13 +1025,227 @@ const SWITCH_MARGIN: chrono::Duration = chrono::Duration::seconds(5);
 /// the shim (or Claude Code just started, whose parent is older still).
 const RECENT: chrono::Duration = chrono::Duration::seconds(5);
 
-/// Record that `alias`'s account changed at `now` (`mcc default`). A
-/// Claude Code session started before then keeps the old account's login,
-/// so the shim writes nothing for it after this ([`predates_switch`]); nor
-/// does a [`Lookup`] started before then.
+/// Record that `alias`'s account changed at `now` (`mcc default`, or `mcc
+/// login` onto another account). A Claude Code session started before then
+/// keeps the old account's login, so the shim writes nothing for it after
+/// this ([`predates_switch`]); nor does a [`Lookup`] started before then.
+/// What the shim saw of the account ([`SEEN_FILE`]) is forgotten with it:
+/// mcc made this switch, so the shim must not take it for an in-session
+/// `/login` and let any older session through.
 pub fn mark_switched(paths: &Paths, alias: &str, now: DateTime<Utc>) -> Result<()> {
+    write_switched(paths, alias, now)?;
+    let seen = paths.profile_state_dir(alias).join(SEEN_FILE);
+    match std::fs::remove_file(&seen) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", seen.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn write_switched(paths: &Paths, alias: &str, now: DateTime<Utc>) -> Result<()> {
     let path = paths.profile_state_dir(alias).join(SWITCHED_FILE);
     crate::fsutil::write_atomic(&path, format!("{}\n", iso(now)).as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// An in-session `/login` (#160)
+// ---------------------------------------------------------------------------
+//
+// `/login` in a running Claude Code session rewrites the profile's state
+// file, so the shim reads the new account's identity at once, while other
+// sessions of the profile, started before, may still report the old
+// account's numbers. So when the shim sees the state file name another
+// account than the one it saw last ([`SEEN_FILE`]), it records the switch
+// as `mcc default` does ([`SWITCHED_FILE`], so [`predates_switch`] and
+// [`Lookup`] hold every older session back), once per change of account.
+//
+// The session that ran `/login` started before the switch too, yet it
+// reports the new account's numbers from its next response on. It can't be
+// told apart from the others but by its numbers, and only by what proves
+// they are not the old account's: the shim keeps the old account's
+// windows as its export had them at the switch. While the old weekly
+// window is still current, every reading of the old account carries its
+// `resets_at`; a reading whose weekly `resets_at` is another (more than
+// [`SAME_WINDOW`] apart; and its 5-hour one too while the old 5-hour window
+// is current) is not the old account's. Such a reading from a session
+// started after the switch before this one ([`ShimSwitch::since`]), when
+// the profile was on the old account, is the new account's, and is
+// written. The first reading after `/login` (its last response was still
+// the old account's) is held back; the next one, after a response from
+// the new account, is written. Anything else stays held back: the old
+// windows unknown or no longer current, a reading without a weekly window,
+// a switch mcc made, or a session older than the switch before.
+
+/// In a profile's state dir (private): the account the shim last saw the
+/// state file name, and the switch it recorded when that account replaced
+/// another (#160).
+pub const SEEN_FILE: &str = "session-account.json";
+
+/// [`SEEN_FILE`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Seen {
+    /// Both UUIDs known.
+    account: Identity,
+    /// The switch the shim recorded when it saw `account` replace another;
+    /// `None` when it saw none.
+    switch: Option<ShimSwitch>,
+}
+
+/// A switch the shim recorded: an in-session `/login`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ShimSwitch {
+    /// When, as written to [`SWITCHED_FILE`].
+    at: String,
+    /// [`SWITCHED_FILE`]'s text before (`None`: there was none): the
+    /// switch since which the profile was on the old account.
+    since: Option<String>,
+    /// The old account's windows' `resets_at` in its export at the switch.
+    five_hour_resets_at: Option<String>,
+    seven_day_resets_at: Option<String>,
+}
+
+/// The account and organization of `identity`, when both are known.
+fn uuids(identity: &Identity) -> Option<(&str, &str)> {
+    Some((
+        identity.account_uuid.as_deref()?,
+        identity.org_uuid.as_deref()?,
+    ))
+}
+
+/// The shim read `identity` from `alias`'s state file at `now`: when it is
+/// another account than the one it saw last (or, the first time, than the
+/// one the export or the cache names), record the switch ([`ShimSwitch`]).
+/// Only a known account and organization count, so an older cache without
+/// them or a half-known login never makes one. One small read when nothing
+/// changed; a write only when something did. Best effort, never logs.
+fn note_account(paths: &Paths, alias: &str, identity: &Identity, now: DateTime<Utc>) {
+    let Some(ids) = uuids(identity) else {
+        return;
+    };
+    let dir = paths.profile_state_dir(alias);
+    let file = dir.join(SEEN_FILE);
+    let seen = read_small(&file).and_then(|b| serde_json::from_slice::<Seen>(&b).ok());
+    let stored =
+        || read_small(&path(paths, alias)).and_then(|b| serde_json::from_slice::<Export>(&b).ok());
+    let before = match &seen {
+        Some(s) => Some(s.account.clone()),
+        None => stored()
+            .map(|e| Identity {
+                account_uuid: e.account_uuid,
+                org_uuid: e.org_uuid,
+                org_type: e.org_type,
+            })
+            .filter(|i| uuids(i).is_some())
+            .or_else(|| {
+                let cache = read_small(&dir.join(crate::commands::statusline::USAGE_FILE))
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())?;
+                let m = MeasuredBy::of_record(&cache)?;
+                Some(Identity {
+                    account_uuid: Some(m.account_uuid),
+                    org_uuid: m.org_uuid,
+                    org_type: None,
+                })
+                .filter(|i| uuids(i).is_some())
+            }),
+    };
+    let save = |s: &Seen| {
+        if let Ok(bytes) = serde_json::to_vec(s) {
+            let _ = crate::fsutil::write_atomic(&file, &bytes);
+        }
+    };
+    let Some(before) = before.filter(|b| uuids(b).is_some_and(|b| b != ids)) else {
+        // The same account (or nothing known before): remember it, keeping
+        // the switch recorded, when it isn't remembered as it is.
+        if seen.as_ref().is_none_or(|s| &s.account != identity) {
+            save(&Seen {
+                account: identity.clone(),
+                switch: seen.and_then(|s| s.switch),
+            });
+        }
+        return;
+    };
+    // Another account: the old one's windows, when its export is still
+    // the old account's, and the switch before this one.
+    let (five_hour_resets_at, seven_day_resets_at) = stored()
+        .filter(|e| {
+            uuids(&Identity {
+                account_uuid: e.account_uuid.clone(),
+                org_uuid: e.org_uuid.clone(),
+                org_type: None,
+            }) == uuids(&before)
+        })
+        .map(|e| {
+            let reset = |w: Option<ExportWindow>| w.and_then(|w| w.resets_at);
+            (reset(e.five_hour), reset(e.seven_day))
+        })
+        .unwrap_or_default();
+    let since = match std::fs::read_to_string(dir.join(SWITCHED_FILE)) {
+        Ok(s) => Some(s.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Unreadable: in doubt, so no reading from before gets through.
+        Err(_) => Some(String::new()),
+    };
+    let at = now.with_nanosecond(0).unwrap_or(now);
+    if write_switched(paths, alias, at).is_err() {
+        return;
+    }
+    save(&Seen {
+        account: identity.clone(),
+        switch: Some(ShimSwitch {
+            at: iso(at),
+            since,
+            five_hour_resets_at,
+            seven_day_resets_at,
+        }),
+    });
+}
+
+/// Whether `record`, a reading from a session that started at `started`,
+/// before `alias`'s last switch at `switched`, can only be the new
+/// account's (see above): that switch is one the shim recorded, the session
+/// started after the one before it, and the reading's windows are not the
+/// old account's current ones.
+fn after_login(
+    paths: &Paths,
+    alias: &str,
+    switched: DateTime<Utc>,
+    started: DateTime<Utc>,
+    record: &Value,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(s) = read_small(&paths.profile_state_dir(alias).join(SEEN_FILE))
+        .and_then(|b| serde_json::from_slice::<Seen>(&b).ok())
+        .and_then(|s| s.switch)
+    else {
+        return false;
+    };
+    let time = |t: &str| {
+        DateTime::parse_from_rfc3339(t.trim())
+            .ok()
+            .map(|t| t.with_timezone(&Utc))
+    };
+    if time(&s.at) != Some(switched) {
+        return false;
+    }
+    let after_since = match &s.since {
+        None => true,
+        Some(t) => time(t).is_some_and(|t| started > t + SWITCH_MARGIN),
+    };
+    if !after_since {
+        return false;
+    }
+    let old = |r: &Option<String>| r.as_deref().and_then(time).filter(|t| *t > now);
+    let reset = |key: &str| record_point(record, key).and_then(|p| p.resets_at);
+    let apart = |a: DateTime<Utc>, b: DateTime<Utc>| (a - b).abs() >= SAME_WINDOW;
+    let (Some(old7), Some(new7)) = (old(&s.seven_day_resets_at), reset("seven_day")) else {
+        return false;
+    };
+    let five_apart = match (old(&s.five_hour_resets_at), reset("five_hour")) {
+        (Some(old5), Some(new5)) => apart(old5, new5),
+        _ => true,
+    };
+    apart(old7, new7) && five_apart
 }
 
 /// What [`SWITCHED_FILE`] says of `alias`'s last account switch.
@@ -1038,17 +1271,25 @@ fn switched_at(paths: &Paths, alias: &str) -> Switch {
     }
 }
 
-/// Whether the session that sent `status` may have started before
-/// `alias`'s last account switch, so that its numbers may be the old
-/// account's: then the shim writes neither the export nor the cache, which
-/// the `--remote` merge would export again. `false` when the account never
-/// switched (one failed `open`); `true` whenever it can't tell.
+/// Whether the session that sent `status` (its cache `record`) may have
+/// started before `alias`'s last account switch, so that its numbers may
+/// be the old account's: then the shim writes neither the export nor the
+/// cache, which the `--remote` merge would export again. `false` when the
+/// account never switched (one failed `open`), or when the switch was an
+/// in-session `/login` and `record` can only be the new account's
+/// ([`after_login`]); `true` whenever it can't tell.
 ///
 /// The session started at the earlier of its Claude Code process's start
 /// ([`session_process_start`]) and `now - cost.total_duration_ms` when the
 /// status gives it. Each can only err towards an earlier start, so towards
 /// skipping.
-pub fn predates_switch(paths: &Paths, alias: &str, status: &Value, now: DateTime<Utc>) -> bool {
+pub fn predates_switch(
+    paths: &Paths,
+    alias: &str,
+    status: &Value,
+    record: &Value,
+    now: DateTime<Utc>,
+) -> bool {
     let switched = match switched_at(paths, alias) {
         Switch::Never => return false,
         Switch::At(t) => t,
@@ -1065,6 +1306,7 @@ pub fn predates_switch(paths: &Paths, alias: &str, status: &Value, now: DateTime
         .map(|d| now - d);
     let started = by_status.map_or(process, |s| s.min(process));
     started <= switched + SWITCH_MARGIN
+        && !after_login(paths, alias, switched, started, record, now)
 }
 
 /// When the Claude Code process the shim runs under started: the nearest
@@ -1416,8 +1658,8 @@ mod tests {
             .unwrap();
     }
 
-    fn account_of(id: Option<Identity>) -> Option<String> {
-        id.and_then(|i| i.account_uuid)
+    fn account_of(id: Option<(Identity, bool)>) -> Option<String> {
+        id.and_then(|(i, _)| i.account_uuid)
     }
 
     #[test]
@@ -1558,14 +1800,14 @@ mod tests {
         let now = Utc::now();
         let status = json!({"rate_limits": {}});
         // Never switched: as before.
-        assert!(!predates_switch(&paths, "work", &status, now));
+        assert!(!predates_switch(&paths, "work", &status, &json!({}), now));
         // Switched just now: this process's session (the test runner) is
         // older.
         mark_switched(&paths, "work", now).unwrap();
-        assert!(predates_switch(&paths, "work", &status, now));
+        assert!(predates_switch(&paths, "work", &status, &json!({}), now));
         // Switched long before anything here started: after it.
         mark_switched(&paths, "work", at("2000-01-01T00:00:00Z")).unwrap();
-        assert!(!predates_switch(&paths, "work", &status, now));
+        assert!(!predates_switch(&paths, "work", &status, &json!({}), now));
         // ...unless the status says the session is older than the switch.
         let marker = paths.profile_state_dir("work").join(SWITCHED_FILE);
         std::fs::write(
@@ -1574,10 +1816,202 @@ mod tests {
         )
         .unwrap();
         let old = json!({"cost": {"total_duration_ms": 2.0 * 3600.0 * 1000.0}});
-        assert!(predates_switch(&paths, "work", &old, now));
+        assert!(predates_switch(&paths, "work", &old, &json!({}), now));
         // A marker that can't be read: in doubt.
         std::fs::write(&marker, "garbage").unwrap();
-        assert!(predates_switch(&paths, "work", &status, now));
+        assert!(predates_switch(&paths, "work", &status, &json!({}), now));
+    }
+
+    /// A cache record with windows resetting at `r5` and `r7`.
+    fn reading(now: DateTime<Utc>, r5: DateTime<Utc>, r7: DateTime<Utc>) -> Value {
+        json!({
+            "updated_at": iso(now),
+            "five_hour": {"used_percentage": 10, "resets_at": r5.timestamp()},
+            "seven_day": {"used_percentage": 20, "resets_at": r7.timestamp()},
+        })
+    }
+
+    fn seen(paths: &Paths) -> Option<Seen> {
+        let raw = std::fs::read(paths.profile_state_dir("default").join(SEEN_FILE)).ok()?;
+        Some(serde_json::from_slice(&raw).unwrap())
+    }
+
+    fn marker(paths: &Paths) -> Option<String> {
+        std::fs::read_to_string(paths.profile_state_dir("default").join(SWITCHED_FILE)).ok()
+    }
+
+    #[test]
+    fn an_in_session_login_is_recorded_once_with_the_old_accounts_windows() {
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let now = Utc::now().with_nanosecond(0).unwrap();
+        let (r5, r7) = (
+            now + chrono::Duration::hours(2),
+            now + chrono::Duration::days(3),
+        );
+        // The first read remembers A: no switch.
+        let a = session_identity(&paths, &cfg, "default", now).unwrap();
+        write_for_session(&paths, "default", &a, &reading(now, r5, r7), now).unwrap();
+        assert_eq!(seen(&paths).unwrap().account, a);
+        assert_eq!(seen(&paths).unwrap().switch, None);
+        assert_eq!(marker(&paths), None);
+
+        // `/login` to B: the switch is recorded now, with A's windows.
+        std::fs::write(&paths.default_json, ACC_B).unwrap();
+        let b = session_identity(&paths, &cfg, "default", now).unwrap();
+        assert_eq!(b.account_uuid.as_deref(), Some("acc-bbbb"));
+        assert_eq!(marker(&paths), Some(format!("{}\n", iso(now))));
+        let s = seen(&paths).unwrap();
+        assert_eq!(s.account, b);
+        let sw = s.switch.unwrap();
+        assert_eq!(sw.at, iso(now));
+        assert_eq!(sw.since, None);
+        assert_eq!(sw.five_hour_resets_at, Some(iso(r5)));
+        assert_eq!(sw.seven_day_resets_at, Some(iso(r7)));
+
+        // Later refreshes (held back, so the export still names A) don't
+        // move it: once per change of account.
+        let later = now + chrono::Duration::minutes(3);
+        session_identity(&paths, &cfg, "default", later).unwrap();
+        assert_eq!(marker(&paths), Some(format!("{}\n", iso(now))));
+        assert_eq!(seen(&paths).unwrap().switch.unwrap().at, iso(now));
+
+        // A plan change of the same account is no switch, and keeps it.
+        std::fs::write(
+            &paths.default_json,
+            ACC_B.replace("claude_max", "claude_pro"),
+        )
+        .unwrap();
+        session_identity(&paths, &cfg, "default", later).unwrap();
+        assert_eq!(marker(&paths), Some(format!("{}\n", iso(now))));
+        let s = seen(&paths).unwrap();
+        assert_eq!(s.account.org_type.as_deref(), Some("claude_pro"));
+        assert_eq!(s.switch.unwrap().at, iso(now));
+
+        // Back to A: another switch, since the one before.
+        std::fs::write(&paths.default_json, ACC_A).unwrap();
+        session_identity(&paths, &cfg, "default", later).unwrap();
+        assert_eq!(marker(&paths), Some(format!("{}\n", iso(later))));
+        let sw = seen(&paths).unwrap().switch.unwrap();
+        assert_eq!(sw.since, Some(iso(now)));
+        // The export is A's, not B's: B's windows are not known.
+        assert_eq!(sw.seven_day_resets_at, None);
+
+        // `mcc default` / `mcc login` forget what the shim saw.
+        mark_switched(&paths, "default", later).unwrap();
+        assert!(seen(&paths).is_none());
+    }
+
+    #[test]
+    fn only_two_known_accounts_make_a_switch() {
+        let now = Utc::now().with_nanosecond(0).unwrap();
+        let cfg = Config::default();
+        let (r5, r7) = (
+            now + chrono::Duration::hours(2),
+            now + chrono::Duration::days(3),
+        );
+        // Nothing seen, exported or cached before: remembered, no switch.
+        let (_d, paths) = home(ACC_B);
+        session_identity(&paths, &cfg, "default", now).unwrap();
+        assert_eq!(marker(&paths), None);
+        assert!(seen(&paths).unwrap().switch.is_none());
+
+        // Nothing seen yet (an mcc from before #160), but the export names
+        // another account: a switch.
+        let (_d, paths) = home(ACC_A);
+        let a = identity(&paths, &cfg, "default", false).unwrap();
+        write_for_session(&paths, "default", &a, &reading(now, r5, r7), now).unwrap();
+        std::fs::write(&paths.default_json, ACC_B).unwrap();
+        session_identity(&paths, &cfg, "default", now).unwrap();
+        assert!(marker(&paths).is_some());
+        assert!(seen(&paths).unwrap().switch.is_some());
+
+        // Nor an export, but a cache that names another account.
+        let (_d, paths) = home(ACC_B);
+        let cache = paths.profile_state_dir("default").join("usage.json");
+        let mut record = reading(now, r5, r7);
+        stamp(&mut record, &a);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, record.to_string()).unwrap();
+        session_identity(&paths, &cfg, "default", now).unwrap();
+        assert!(marker(&paths).is_some());
+
+        // An older cache that names no account: no switch.
+        let (_d, paths) = home(ACC_B);
+        let cache = paths.profile_state_dir("default").join("usage.json");
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, reading(now, r5, r7).to_string()).unwrap();
+        session_identity(&paths, &cfg, "default", now).unwrap();
+        assert_eq!(marker(&paths), None);
+
+        // A login without its organization: neither remembered nor a
+        // switch.
+        let (_d, paths) = home(r#"{"oauthAccount":{"accountUuid":"acc-cccc"}}"#);
+        write_for_session(&paths, "default", &a, &reading(now, r5, r7), now).unwrap();
+        session_identity(&paths, &cfg, "default", now).unwrap();
+        assert_eq!(marker(&paths), None);
+        assert!(seen(&paths).is_none());
+    }
+
+    #[test]
+    fn after_a_login_only_numbers_that_cannot_be_the_old_accounts_get_through() {
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let now = Utc::now().with_nanosecond(0).unwrap();
+        let h = chrono::Duration::hours;
+        let (a5, a7) = (now + h(2), now + h(72));
+        let (b5, b7) = (now + h(4), now + h(120));
+        let status = json!({});
+        let a = session_identity(&paths, &cfg, "default", now).unwrap();
+        write_for_session(&paths, "default", &a, &reading(now, a5, a7), now).unwrap();
+        std::fs::write(&paths.default_json, ACC_B).unwrap();
+        session_identity(&paths, &cfg, "default", now).unwrap();
+        // This test's process started before the switch.
+        let held =
+            |r: &Value, at: DateTime<Utc>| predates_switch(&paths, "default", &status, r, at);
+
+        // Still the old account's windows (another session, or the
+        // `/login` session before its next response): held back.
+        assert!(held(&reading(now, a5, a7), now));
+        // A rolled-over 5-hour window, the weekly one still A's: held.
+        assert!(held(&reading(now, now + h(5), a7), now));
+        // Another weekly window but A's current 5-hour one: held.
+        assert!(held(&reading(now, a5, b7), now));
+        // Within 5 minutes of A's: the same window, held.
+        let near = a7 + chrono::Duration::minutes(4);
+        assert!(held(&reading(now, b5, near), now));
+        // No weekly window: can't tell, held.
+        let no_week = json!({"five_hour": {"used_percentage": 1, "resets_at": b5.timestamp()}});
+        assert!(held(&no_week, now));
+        // Neither window is A's: the new account's, written.
+        assert!(!held(&reading(now, b5, b7), now));
+        // ...also once A's 5-hour window is over (the weekly one decides).
+        assert!(!held(&reading(now, b5, b7), a5 + h(1)));
+        // Once A's weekly window is over, a reading of A's next week can't be
+        // told apart: held.
+        assert!(held(&reading(now, b5, b7), a7 + h(1)));
+
+        // A session older than the switch before this one: held.
+        let file = paths.profile_state_dir("default").join(SEEN_FILE);
+        let mut s = seen(&paths).unwrap();
+        s.switch.as_mut().unwrap().since = Some(iso(now - chrono::Duration::seconds(1)));
+        std::fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(held(&reading(now, b5, b7), now));
+        // The switch before unreadable: held.
+        s.switch.as_mut().unwrap().since = Some(String::new());
+        std::fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(held(&reading(now, b5, b7), now));
+        // Long before anything here started: through again.
+        s.switch.as_mut().unwrap().since = Some("2000-01-01T00:00:00Z".into());
+        std::fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(!held(&reading(now, b5, b7), now));
+
+        // A later switch mcc made (`mcc default`, `mcc login`): held.
+        mark_switched(&paths, "default", now + chrono::Duration::seconds(1)).unwrap();
+        assert!(held(&reading(now, b5, b7), now));
+        // A seen file left from another switch than the last: held.
+        std::fs::write(&file, serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(held(&reading(now, b5, b7), now));
     }
 
     #[test]
@@ -1654,7 +2088,7 @@ mod tests {
         write_live(&lookup);
         assert!(!out.exists());
         // The shim checks no lookup: unchanged.
-        let id = session_identity(&paths, &cfg, "default").unwrap();
+        let id = session_identity(&paths, &cfg, "default", now).unwrap();
         write_for_session(&paths, "default", &id, &record, now).unwrap();
         assert_eq!(exported_account().as_deref(), Some("acc-bbbb"));
     }
