@@ -74,6 +74,59 @@ fn healthy() -> Sandbox {
     sb
 }
 
+/// The identifiers the seeded exports name, never to be printed.
+const ACCOUNT_UUID: &str = "acc-0d0c7e57-1111-4222-8333-444455556666";
+const ORG_UUID: &str = "org-0d0c7e57-7777-4888-9999-aaaabbbbcccc";
+
+/// A `mcc-usage/1` export of `alias` measured `secs_ago` seconds ago,
+/// naming the seeded account when `identified`.
+fn seed_export(sb: &Sandbox, alias: &str, secs_ago: i64, identified: bool) {
+    let now = chrono::Utc::now();
+    let iso =
+        |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let id = |v: &str| identified.then(|| v.to_string());
+    let export = serde_json::json!({
+        "schema": "mcc-usage/1",
+        "alias": alias,
+        "account_uuid": id(ACCOUNT_UUID),
+        "org_uuid": id(ORG_UUID),
+        "org_type": id("claude_max"),
+        "measured_at": iso(now - chrono::Duration::seconds(secs_ago)),
+        "written_at": iso(now - chrono::Duration::seconds(secs_ago)),
+        "source": "statusline",
+        "five_hour": null,
+        "seven_day": {"used_percentage": 12.5, "resets_at": iso(now + chrono::Duration::days(3))},
+    });
+    sb.write(
+        &format!(".mcc/share/usage/{alias}.json"),
+        &serde_json::to_string_pretty(&export).unwrap(),
+    );
+}
+
+/// [`healthy`] with the `mcc statusline` shim in every profile and a fresh
+/// usage export for the default and `work`.
+fn healthy_with_exports() -> Sandbox {
+    let sb = healthy();
+    sb.mcc()
+        .args(["statusline", "install", "--all-profiles"])
+        .assert()
+        .success();
+    seed_export(&sb, "default", 60, true);
+    seed_export(&sb, "work", 60, true);
+    sb
+}
+
+/// Set back the modification time of `rel` (a file) by `secs` seconds.
+fn age(sb: &Sandbox, rel: &str, secs: u64) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    std::fs::File::options()
+        .write(true)
+        .open(sb.path(rel))
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
 fn set_mode(sb: &Sandbox, rel: &str, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(sb.path(rel), std::fs::Permissions::from_mode(mode)).unwrap();
@@ -81,7 +134,7 @@ fn set_mode(sb: &Sandbox, rel: &str, mode: u32) {
 
 #[test]
 fn a_healthy_setup_passes_and_nothing_is_written() {
-    let sb = healthy();
+    let sb = healthy_with_exports();
     let config = sb.read(".mcc/config.toml");
     let zshrc = sb.read(".zshrc");
     let err = passing(&sb);
@@ -400,7 +453,7 @@ fn share_leftovers_are_reported_with_their_fix() {
 
 #[test]
 fn drift_is_a_warning_with_the_sync_command() {
-    let sb = healthy();
+    let sb = healthy_with_exports();
     sb.write(".claude/skills/gamma/SKILL.md", "gamma");
     let err = passing(&sb);
     assert!(err.contains("1 behind the default"), "{err}");
@@ -624,8 +677,14 @@ fn token_expiry_is_reported_with_live_usage() {
 #[test]
 fn the_statusline_shim_is_expected_in_every_profile() {
     let sb = healthy();
-    // Not installed: nothing to check.
-    assert!(of(&findings(&sb, &[]), Some("work"), "statusline").is_empty());
+    // Installed nowhere (#155): a warning in each subscription profile,
+    // pointing at `--all-profiles`.
+    let all = findings(&sb, &[]);
+    for profile in ["default", "work", "lab"] {
+        let f = one(&all, Some(profile), "statusline");
+        assert_eq!(f["status"], "warn", "{f}");
+        assert_eq!(f["fix"], "mcc statusline install --all-profiles", "{f}");
+    }
 
     sb.write(
         ".claude/settings.json",
@@ -922,4 +981,283 @@ fn doctor_checks_devin_without_showing_its_token() {
         cli["fix"].as_str().unwrap().contains("MCC_DEVIN_BIN"),
         "{cli}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Usage export health (#155)
+// ---------------------------------------------------------------------------
+
+/// The message of `profile`'s `check`.
+fn message<'a>(all: &'a [serde_json::Value], profile: &str, check: &str) -> &'a str {
+    one(all, Some(profile), check)["message"].as_str().unwrap()
+}
+
+#[test]
+fn a_fresh_export_is_reported_with_its_age_and_identity() {
+    let sb = healthy_with_exports();
+    let all = findings(&sb, &[]);
+    for profile in ["default", "work", "lab"] {
+        assert_eq!(one(&all, Some(profile), "statusline")["status"], "ok");
+    }
+    for profile in ["default", "work"] {
+        let f = one(&all, Some(profile), "usage_export");
+        assert_eq!(f["status"], "ok", "{f}");
+        let msg = f["message"].as_str().unwrap();
+        assert!(
+            msg.contains(&format!(
+                "~/.mcc/share/usage/{profile}.json measured 1m ago"
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("by the status line"), "{msg}");
+        assert!(msg.contains("identity: yes"), "{msg}");
+        assert_eq!(f["fix"], serde_json::Value::Null);
+    }
+    // `lab` was never used: no export yet is fine.
+    let lab = one(&all, Some("lab"), "usage_export");
+    assert_eq!(lab["status"], "ok", "{lab}");
+    assert!(
+        lab["message"]
+            .as_str()
+            .unwrap()
+            .contains("no usage export yet (~/.mcc/share/usage/lab.json)"),
+        "{lab}"
+    );
+}
+
+#[test]
+fn an_export_without_identifiers_says_identity_no() {
+    let sb = healthy_with_exports();
+    seed_export(&sb, "work", 60, false);
+    let all = findings(&sb, &[]);
+    let f = one(&all, Some("work"), "usage_export");
+    assert_eq!(f["status"], "ok", "{f}");
+    assert!(
+        f["message"].as_str().unwrap().contains("identity: no"),
+        "{f}"
+    );
+    assert!(message(&all, "default", "usage_export").contains("identity: yes"));
+}
+
+#[test]
+fn a_missing_export_warns_only_when_the_profile_was_used() {
+    let sb = healthy_with_exports();
+    std::fs::remove_file(sb.path(".mcc/share/usage/default.json")).unwrap();
+    let err = passing(&sb);
+    assert!(
+        err.contains("no usage export (~/.mcc/share/usage/default.json), though the profile was used just now"),
+        "{err}"
+    );
+    let all = findings(&sb, &[]);
+    let f = one(&all, Some("default"), "usage_export");
+    assert_eq!(f["status"], "warn", "{f}");
+    // The shim is set: starting a session is what refreshes it.
+    assert!(
+        f["fix"]
+            .as_str()
+            .unwrap()
+            .starts_with("start the profile in Claude Code"),
+        "{f}"
+    );
+    // Not used in the last 24 hours: no warning.
+    age(&sb, ".claude/history.jsonl", 2 * 86400);
+    age(&sb, ".claude/projects/-tmp-proj/session1.jsonl", 2 * 86400);
+    let all = findings(&sb, &[]);
+    let f = one(&all, Some("default"), "usage_export");
+    assert_eq!(f["status"], "ok", "{f}");
+    assert!(
+        f["message"]
+            .as_str()
+            .unwrap()
+            .contains("the status line writes it in the profile's next session"),
+        "{f}"
+    );
+}
+
+#[test]
+fn a_stale_export_warns_only_when_the_profile_was_used_since() {
+    let sb = healthy_with_exports();
+    seed_export(&sb, "default", 2 * 86400, true);
+    seed_export(&sb, "lab", 3 * 86400, true);
+    let o = doctor(&sb, &[]);
+    let err = out(&o.stderr);
+    assert!(o.status.success(), "warnings only: {err}");
+    assert!(
+        err.contains("usage export ~/.mcc/share/usage/default.json measured 2d ago (by the status line), identity: yes, though the profile was used just now: other apps show old numbers"),
+        "{err}"
+    );
+    let all = findings(&sb, &[]);
+    assert_eq!(one(&all, Some("default"), "usage_export")["status"], "warn");
+    // `lab` wasn't used: an old export is no warning.
+    let lab = one(&all, Some("lab"), "usage_export");
+    assert_eq!(lab["status"], "ok", "{lab}");
+    assert!(
+        lab["message"].as_str().unwrap().ends_with(
+            "measured 3d ago (by the status line), identity: yes; the profile wasn't used since"
+        ),
+        "{lab}"
+    );
+    // Used two days ago, before the export was measured: no warning either.
+    sb.write(".mcc/profiles/lab/history.jsonl", "{}\n");
+    age(&sb, ".mcc/profiles/lab/history.jsonl", 4 * 86400);
+    let all = findings(&sb, &[]);
+    assert_eq!(one(&all, Some("lab"), "usage_export")["status"], "ok");
+}
+
+#[test]
+fn without_the_shim_a_stale_export_points_at_all_profiles() {
+    let sb = healthy();
+    seed_export(&sb, "work", 2 * 86400, true);
+    sb.write(".mcc/profiles/work/history.jsonl", "{}\n");
+    let o = doctor(&sb, &[]);
+    let err = out(&o.stderr);
+    assert!(o.status.success(), "warnings only: {err}");
+    assert!(
+        err.contains("fix: `mcc statusline install --all-profiles`"),
+        "{err}"
+    );
+    let all = findings(&sb, &[]);
+    for (profile, check) in [
+        ("work", "usage_export"),
+        ("default", "usage_export"),
+        ("work", "statusline"),
+    ] {
+        let f = one(&all, Some(profile), check);
+        assert_eq!(f["status"], "warn", "{f}");
+        assert_eq!(f["fix"], "mcc statusline install --all-profiles", "{f}");
+    }
+    assert!(
+        message(&all, "work", "statusline").contains(
+            "the mcc statusline is not set in ~/.mcc/profiles/work/settings.json: the profile's usage export changes only on `mcc usage --all`"
+        ),
+        "{all:#?}"
+    );
+}
+
+#[test]
+fn a_declined_shim_is_reported_without_a_warning() {
+    let sb = healthy();
+    let cfg = sb.read(".mcc/config.toml");
+    sb.write(
+        ".mcc/config.toml",
+        &format!("{cfg}\n[statusline]\nall_profiles = false\n"),
+    );
+    seed_export(&sb, "default", 60, true);
+    seed_export(&sb, "work", 60, true);
+    let all = findings(&sb, &[]);
+    for profile in ["default", "work", "lab"] {
+        let f = one(&all, Some(profile), "statusline");
+        assert_eq!(f["status"], "ok", "{f}");
+        assert!(
+            f["message"]
+                .as_str()
+                .unwrap()
+                .contains("[statusline] all_profiles = false"),
+            "{f}"
+        );
+    }
+    assert!(all.iter().all(|f| f["status"] != "warn"), "{all:#?}");
+}
+
+#[test]
+fn an_invalid_export_is_a_warning() {
+    let sb = healthy_with_exports();
+    for bad in [
+        "{not json".to_string(),
+        sb.read(".mcc/share/usage/default.json")
+            .replace("mcc-usage/1", "mcc-usage/9"),
+        // Another profile's export under this name.
+        sb.read(".mcc/share/usage/default.json")
+            .replace("\"alias\": \"default\"", "\"alias\": \"other\""),
+        sb.read(".mcc/share/usage/default.json")
+            .replace("\"measured_at\": \"", "\"measured_at\": \"x"),
+    ] {
+        sb.write(".mcc/share/usage/work.json", &bad);
+        let o = doctor(&sb, &["--json"]);
+        assert!(o.status.success(), "{}", out(&o.stderr));
+        let all = json(&o.stdout);
+        let f = one(all.as_array().unwrap(), Some("work"), "usage_export");
+        assert_eq!(f["status"], "warn", "{bad}: {f}");
+        assert_eq!(
+            f["message"],
+            "~/.mcc/share/usage/work.json is not a valid mcc-usage/1 usage export of profile \"work\""
+        );
+        assert_eq!(
+            f["fix"],
+            "remove ~/.mcc/share/usage/work.json: mcc writes it again"
+        );
+    }
+}
+
+#[test]
+fn api_key_profiles_get_no_export_check() {
+    let sb = healthy_with_exports();
+    sb.mcc()
+        .args(["add", "api", "--fresh", "--api-key-stdin", "-y"])
+        .write_stdin("sk-ant-test-doctor\n")
+        .assert()
+        .success();
+    let all = findings(&sb, &[]);
+    assert!(of(&all, Some("api"), "usage_export").is_empty(), "{all:#?}");
+    // Its shim is in its overlay (`mcc add`), as before.
+    assert_eq!(one(&all, Some("api"), "statusline")["status"], "ok");
+
+    // An API-key default profile has no export either, nor the shim check.
+    let sb = healthy();
+    let mut s = json(sb.read(".claude/settings.json").as_bytes());
+    s["apiKeyHelper"] = serde_json::json!("echo key");
+    sb.write(".claude/settings.json", &s.to_string());
+    let all = findings(&sb, &[]);
+    assert!(of(&all, Some("default"), "usage_export").is_empty());
+    assert!(of(&all, Some("default"), "statusline").is_empty());
+}
+
+#[test]
+fn the_export_check_never_prints_identifiers_or_emails() {
+    let sb = healthy_with_exports();
+    // The state files name the same account, with an email.
+    let mut state = json(sb.read(".claude.json").as_bytes());
+    state["oauthAccount"] = serde_json::json!({
+        "emailAddress": "secret-owner@example.com",
+        "accountUuid": ACCOUNT_UUID,
+        "organizationUuid": ORG_UUID,
+        "organizationType": "claude_max",
+    });
+    sb.write(".claude.json", &state.to_string());
+    seed_export(&sb, "lab", 2 * 86400, true);
+    sb.write(".mcc/profiles/lab/history.jsonl", "{}\n");
+    for args in [&[][..], &["--json"], &["--json-v2"]] {
+        let o = doctor(&sb, args);
+        for text in [out(&o.stdout), out(&o.stderr)] {
+            for secret in [ACCOUNT_UUID, ORG_UUID, "0d0c7e57", "secret-owner"] {
+                assert!(!text.contains(secret), "{secret} in {args:?}: {text}");
+            }
+        }
+    }
+    // The new findings name no email at all (the `login` check reports
+    // `claude auth status`'s, as before).
+    let all = findings(&sb, &[]);
+    for f in all
+        .iter()
+        .filter(|f| f["check"] == "usage_export" || f["check"] == "statusline")
+    {
+        let text = f.to_string();
+        assert!(!text.contains('@'), "{text}");
+    }
+}
+
+#[test]
+fn the_export_check_writes_nothing() {
+    let sb = healthy();
+    let o = doctor(&sb, &["--json"]);
+    assert!(o.status.success(), "{}", out(&o.stderr));
+    assert!(!sb.exists(".mcc/share"), "doctor created the export folder");
+    let sb = healthy_with_exports();
+    let before = sb.read(".mcc/share/usage/work.json");
+    doctor(&sb, &[]);
+    assert_eq!(sb.read(".mcc/share/usage/work.json"), before);
+    for alias in ["default", "work", "lab"] {
+        let memo = format!(".mcc/state/{alias}/export-identity.json");
+        assert!(!sb.exists(&memo), "{memo}");
+    }
 }
