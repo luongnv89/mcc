@@ -632,13 +632,15 @@ fn onboarded(state_json: &Path) {
 /// usage export and the identity remembered for it (#152, so the old
 /// account's numbers never show under the new one's identity; the next
 /// status-line refresh or `mcc usage --all` writes it again), its saved
-/// login (#148), and a failed token refresh. Marks the switch too.
-fn forget_account_state(paths: &Paths, name: &str) {
-    mark_switched(paths, name);
+/// login (#148), and a failed token refresh. Marks the switch too. Also
+/// `mcc login` onto another account (#160); `cmd` names the command in
+/// the log.
+pub(crate) fn forget_account_state(paths: &Paths, name: &str, cmd: &str) {
+    mark_switched_by(paths, name, cmd);
     if let Err(e) = crate::usage_export::remove(paths, name) {
         crate::log::write(
             "WARN",
-            &format!("default: could not remove the usage export of {name}: {e:#}"),
+            &format!("{cmd}: could not remove the usage export of {name}: {e:#}"),
         );
     }
     let dir = paths.profile_state_dir(name);
@@ -654,7 +656,7 @@ fn forget_account_state(paths: &Paths, name: &str) {
         {
             crate::log::write(
                 "WARN",
-                &format!("default: could not remove {}: {e}", path.display()),
+                &format!("{cmd}: could not remove {}: {e}", path.display()),
             );
         }
     }
@@ -665,10 +667,14 @@ fn forget_account_state(paths: &Paths, name: &str) {
 /// still be signed in to the old account. Stamped again after each
 /// sign-out and sign-in, so the last one counts.
 fn mark_switched(paths: &Paths, name: &str) {
+    mark_switched_by(paths, name, "default");
+}
+
+fn mark_switched_by(paths: &Paths, name: &str, cmd: &str) {
     if let Err(e) = crate::usage_export::mark_switched(paths, name, chrono::Utc::now()) {
         crate::log::write(
             "WARN",
-            &format!("default: could not record the account switch of {name}: {e:#}"),
+            &format!("{cmd}: could not record the account switch of {name}: {e:#}"),
         );
     }
 }
@@ -903,7 +909,7 @@ fn trade_profile(
     follow: bool,
 ) -> Result<()> {
     let alias = side.name();
-    forget_account_state(paths, "default");
+    forget_account_state(paths, "default", "default");
 
     // What described `first` under `alias` moves with it: the record, the
     // label, the cross-organization allowance and the cached usage go, and
@@ -938,7 +944,7 @@ fn trade_profile(
         ))
         .into());
     }
-    forget_account_state(paths, alias);
+    forget_account_state(paths, alias, "default");
     let mut note = paths.display(&paths.config_file);
     if moved > 0 {
         note.push_str(&format!(
@@ -1215,7 +1221,7 @@ fn switch_new(paths: &Paths, cfg: &mut Config, args: &DefaultArgs) -> Result<()>
             e
         },
     )?;
-    forget_account_state(paths, "default");
+    forget_account_state(paths, "default", "default");
     crate::log::write("INFO", "default: switched to another account");
 
     // The new account is a profile's too. ~/.claude's old account is on no

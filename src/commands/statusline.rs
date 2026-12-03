@@ -97,16 +97,20 @@ pub fn render(paths: &Paths, prefix: bool) -> Result<()> {
     {
         let now = chrono::Utc::now();
         if let Some(mut usage) = usage_record(name, &status, now) {
-            // A session started before `mcc default` changed this profile's
-            // account may still report the old account's numbers: neither
-            // cached nor exported under the new one (#152).
-            let skip = crate::usage_export::predates_switch(paths, name, &status, now);
             // The account these numbers are, read once for the record and
             // the export (#152): the record names it, so the `--remote`
-            // merge exports them again only under that account.
-            let identity = (!skip && !own_login)
-                .then(|| crate::usage_export::session_identity(paths, &cfg, name))
+            // merge exports them again only under that account. Read first:
+            // a state file naming another account than before (an
+            // in-session `/login`) records a switch (#160), checked next.
+            let identity = (!own_login)
+                .then(|| crate::usage_export::session_identity(paths, &cfg, name, now))
                 .flatten();
+            // A session started before this profile's account changed (`mcc
+            // default`, `mcc login`, `/login`) may still report the old
+            // account's numbers: neither cached nor exported under the new
+            // one (#152, #160).
+            let skip = crate::usage_export::predates_switch(paths, name, &status, &usage, now);
+            let identity = identity.filter(|_| !skip);
             if let Some(identity) = &identity {
                 crate::usage_export::stamp(&mut usage, identity);
             }
