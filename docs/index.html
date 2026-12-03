@@ -23,7 +23,7 @@
     "description": "Manage multiple Claude Code profiles (accounts) from one CLI.",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux",
-    "softwareVersion": "0.14.0",
+    "softwareVersion": "0.15.0",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "codeRepository": "https://github.com/luongnv89/mcc",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -56,7 +56,7 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div>
-        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.14.0"><span class="pill-tag">v0.14.0</span> What's new: sync two profiles with each other<span aria-hidden="true">→</span></a></p>
+        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.15.0"><span class="pill-tag">v0.15.0</span> What's new: your usage, readable by other apps<span aria-hidden="true">→</span></a></p>
         <span class="eyebrow">Open-source CLI · macOS &amp; Linux</span>
         <h1>Run every Claude Code account <span class="hl">side by side.</span></h1>
         <p class="lede">Claude Code keeps one login in <code>~/.claude</code>. mcc gives each account its own command and a copy of your setup: <code>work</code> for one, <code>claude</code> for the other.</p>
@@ -313,12 +313,13 @@ Login successful.
           <div class="sim-cap">
             <div>
               <h3>Every limit on one screen</h3>
-              <p><code>mcc usage</code> shows each account's 5-hour and weekly usage and when it resets. Anything at 80% gets a <code>!</code>, at 95% a <code>!!</code>, so it reads the same without colour.</p>
+              <p><code>mcc usage</code> shows each account's 5-hour and weekly usage and when it resets. Anything at 80% gets a <code>!</code>, at 95% a <code>!!</code>, so it reads the same without colour. Other apps on your machine, such as CUStats for Mac, read the same numbers from mcc's usage export.</p>
             </div>
             <ul class="sim-facts">
               <li>Reads no token, touches no network</li>
               <li>Emails hidden by default</li>
               <li><a href="docs.html#cmd-usage">mcc usage</a></li>
+              <li><a href="docs.html#usage-export">Usage export for other apps</a></li>
             </ul>
           </div>
           <figure class="term" aria-label="Terminal: mcc usage output for two subscriptions, an API-key profile and Devin">
@@ -641,7 +642,7 @@ Here: `work` — the default for ~/code/app
         </details>
         <details>
           <summary>What does mcc send over the network?</summary>
-          <div><p>By default, nothing: <code>mcc list</code>, <code>mcc usage</code> and <code>mcc run</code> read the usage <code>mcc statusline</code> cached on your machine. The live lookup is opt-in (<code>mcc usage --all</code>, with a risk notice each time), and machines you list are read over SSH with your own keys, only with <code>mcc usage --remote</code>. <code>mcc remote</code> runs the commands Claude writes on a machine you name, over SSH, and sends no login or token to it. A login token is never printed, logged or written to disk. Details are on the <a href="privacy.html">privacy page</a>.</p></div>
+          <div><p>By default, nothing: <code>mcc list</code>, <code>mcc usage</code> and <code>mcc run</code> read the usage <code>mcc statusline</code> cached on your machine. The live lookup is opt-in (<code>mcc usage --all</code>, with a risk notice each time), and machines you list are read over SSH with your own keys, only with <code>mcc usage --remote</code>. <code>mcc remote</code> runs the commands Claude writes on a machine you name, over SSH, and sends no login or token to it. The usage export for other apps is a local file in <code>~/.mcc/share/usage</code>, never sent anywhere. A login token is never printed, logged or written to disk. Details are on the <a href="privacy.html">privacy page</a>.</p></div>
         </details>
         <details>
           <summary>Is the usage data official?</summary>

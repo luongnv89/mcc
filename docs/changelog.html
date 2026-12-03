@@ -52,7 +52,28 @@
           <h2>Unreleased</h2>
           <span class="pill pill-muted">main</span>
         </div>
-        <p style="margin:0">Nothing yet beyond 0.14.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+        <p style="margin:0">Nothing yet beyond 0.15.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+      </article>
+
+      <article class="release" id="v0.15.0">
+        <div class="release-head">
+          <h2>0.15.0</h2>
+          <span class="pill pill-muted">2026-12-03</span>
+        </div>
+        <p>mcc now publishes each account's usage for other apps on your machine, such as CUStats for Mac: one small file per profile with its 5-hour and weekly numbers and the account they belong to, never an email or a token. The status line can now keep those files fresh in every profile at once. The numbers never step backwards when several sessions write at once, and they are never put under the wrong account after you switch one. Nothing is sent anywhere. <a href="https://github.com/luongnv89/mcc/releases/tag/v0.15.0">Release v0.15.0</a>.</p>
+
+        <h3>Added</h3>
+        <ul>
+          <li>A usage export for other apps. mcc writes <code>~/.mcc/share/usage/&lt;alias&gt;.json</code> for the default and each subscription profile, wherever it saves the profile's usage: on every status-line refresh, after <code>mcc usage --all</code> and after <code>mcc usage --remote</code>. Each file has the 5-hour and weekly percent used and reset times, when they were measured, and the account's and organization's IDs (when mcc knows them), never an email, a token or anything from your login. The format, <code>mcc-usage/1</code>, is a public contract with a JSON Schema: fields are only ever added. <code>mcc delete</code>, <code>mcc rename</code> and <code>mcc default</code> keep the files in step. See <a href="docs.html#usage-export">Usage export for other apps</a>.</li>
+          <li>The status line in every profile. <code>mcc statusline install --all-profiles</code> puts the status-line shim in the default and in every subscription profile at once, synced or not, each keeping its own status line, so each account's usage stays fresh with no network request. <code>mcc doctor</code> and <code>mcc add</code> offer this once at a terminal, <code>no</code> by default, and remember your answer. See <a href="docs.html#cmd-statusline">mcc statusline</a>.</li>
+          <li><code>mcc doctor</code> reports whether the status line is set in each profile and whether its usage export is there, valid and recent, with how old its numbers are. These are warnings, never problems. See <a href="docs.html#cmd-doctor">mcc doctor</a>.</li>
+        </ul>
+
+        <h3>Fixed</h3>
+        <ul>
+          <li>Usage numbers no longer step backwards when several Claude Code sessions of one profile, or <code>mcc usage --all</code>, write its usage at once: within a window the higher number is kept, and a new window replaces the old one. This covers the cache <code>mcc usage</code> reads and the usage export, for numbers of the same account only.</li>
+          <li>After <code>mcc login</code> or an in-session <code>/login</code> moves a profile to another account, sessions started before can no longer put the old account's numbers under the new account. <code>mcc login</code> onto another account now records the switch as <code>mcc default</code> does, and the session that ran <code>/login</code> starts writing again once its numbers are the new account's.</li>
+        </ul>
       </article>
 
       <article class="release" id="v0.14.0">
