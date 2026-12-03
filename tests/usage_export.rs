@@ -573,6 +573,118 @@ fn the_shims_cache_names_the_account_unless_the_login_is_its_own() {
     assert!(cache.get("account_uuid").is_none(), "{cache}");
 }
 
+/// Claude Code's status JSON with these numbers and resets (epoch seconds).
+fn status_of(five: (f64, i64), seven: (f64, i64)) -> String {
+    json!({"rate_limits": {
+        "five_hour": {"used_percentage": five.0, "resets_at": five.1},
+        "seven_day": {"used_percentage": seven.0, "resets_at": seven.1},
+    }})
+    .to_string()
+}
+
+#[test]
+fn two_sessions_of_one_profile_never_step_the_numbers_backwards() {
+    // #153: two Claude Code sessions on `work` refresh in turn; the one
+    // that saw less writes last. Cache and export keep the higher numbers.
+    let sb = sandbox();
+    let now = chrono::Utc::now().timestamp();
+    let (r5, r7) = (now + 2 * 3600, now + 3 * 86400);
+    let work = Some(".mcc/profiles/work");
+    render(&sb, work, &status_of((30.0, r5), (50.0, r7)), "022");
+    render(&sb, work, &status_of((25.0, r5), (51.0, r7)), "022");
+    let cache = json(sb.read(".mcc/state/work/usage.json").as_bytes());
+    assert_eq!(cache["five_hour"]["used_percentage"], 30.0, "{cache}");
+    assert_eq!(cache["seven_day"]["used_percentage"], 51.0, "{cache}");
+    assert_eq!(cache["account_uuid"], "acc-work");
+    let e = export(&sb, "work");
+    assert_eq!(e["five_hour"]["used_percentage"], 30.0);
+    assert_eq!(e["seven_day"]["used_percentage"], 51.0);
+    assert_eq!(e["account_uuid"], "acc-work");
+
+    // The 5-hour window resets: the new one replaces it, lower or not; a
+    // session still showing the old window is ignored after that.
+    let next = r5 + 5 * 3600;
+    render(&sb, work, &status_of((2.0, next), (51.0, r7)), "022");
+    render(&sb, work, &status_of((31.0, r5), (51.0, r7)), "022");
+    let e = export(&sb, "work");
+    assert_eq!(e["five_hour"]["used_percentage"], 2.0);
+    let next_iso = chrono::DateTime::from_timestamp(next, 0)
+        .unwrap()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert_eq!(e["five_hour"]["resets_at"], next_iso);
+    assert_no_secrets(&sb);
+}
+
+#[test]
+fn a_live_lookup_never_steps_the_numbers_backwards_either() {
+    // #153: `mcc usage --all` merges with what is cached and exported too.
+    let sb = usage_sandbox();
+    let mut state = json(sb.read(".claude.json").as_bytes());
+    state["oauthAccount"]["accountUuid"] = json!(ACCOUNT_UUID);
+    state["oauthAccount"]["organizationUuid"] = json!(ORG_UUID);
+    state["oauthAccount"]["organizationType"] = json!("claude_max");
+    sb.write(".claude.json", &state.to_string());
+    let (five, week) = (common::rfc3339_in(2 * 3600), common::rfc3339_in(3 * 86400));
+    let lookup = |p5: f64, p7: f64| {
+        let (five, week) = (five.clone(), week.clone());
+        let stub = UsageStub::start(move |_| {
+            (
+                200,
+                format!(
+                    r#"{{"five_hour":{{"utilization":{p5},"resets_at":"{five}"}},"seven_day":{{"utilization":{p7},"resets_at":"{week}"}}}}"#
+                ),
+            )
+        });
+        sb.mcc()
+            .env("MCC_USAGE_URL", &stub.url)
+            .args(["usage", "--all"])
+            .assert()
+            .success();
+    };
+    lookup(50.0, 30.0);
+    lookup(40.0, 31.0);
+    let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(cache["five_hour"]["used_percentage"], 50.0, "{cache}");
+    assert_eq!(cache["seven_day"]["used_percentage"], 31.0, "{cache}");
+    let d = export(&sb, "default");
+    assert_eq!(d["source"], "live");
+    assert_eq!(d["account_uuid"], ACCOUNT_UUID);
+    assert_eq!(d["five_hour"]["used_percentage"], 50.0);
+    assert_eq!(d["seven_day"]["used_percentage"], 31.0);
+    assert_no_secrets(&sb);
+}
+
+#[test]
+fn a_session_whose_login_is_its_own_is_never_merged_into_the_export() {
+    // `CLAUDE_CONFIG_DIR` set to ~/.claude: maybe another account. Its
+    // numbers replace the default's cache (they name no account) and are
+    // never exported; the default's export keeps its own account's.
+    let sb = sandbox();
+    let now = chrono::Utc::now().timestamp();
+    let (r5, r7) = (now + 2 * 3600, now + 3 * 86400);
+    render(&sb, None, &status_of((40.0, r5), (60.0, r7)), "022");
+    let before = sb.read(&export_rel("default"));
+    render(
+        &sb,
+        Some(".claude"),
+        &status_of((90.0, r5), (95.0, r7)),
+        "022",
+    );
+    let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(cache["five_hour"]["used_percentage"], 90.0, "{cache}");
+    assert!(cache.get("account_uuid").is_none(), "{cache}");
+    assert_eq!(sb.read(&export_rel("default")), before);
+    // The default's own session next: the unstamped cache is replaced,
+    // not merged (90 is not this account's), and so is the export's 5h.
+    render(&sb, None, &status_of((41.0, r5), (61.0, r7)), "022");
+    let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(cache["five_hour"]["used_percentage"], 41.0, "{cache}");
+    let e = export(&sb, "default");
+    assert_eq!(e["five_hour"]["used_percentage"], 41.0);
+    assert_eq!(e["seven_day"]["used_percentage"], 61.0);
+    assert_eq!(e["account_uuid"], ACCOUNT_UUID);
+}
+
 #[test]
 fn the_remote_merge_keeps_this_machines_own_live_lookup_live() {
     // `--remote --all`: this machine's own lookup is the newest point; the
