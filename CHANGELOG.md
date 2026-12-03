@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-03
+
+mcc now publishes each account's usage for other apps on your machine: one small JSON file per subscription profile (the default included), `~/.mcc/share/usage/<alias>.json` (schema `mcc-usage/1`, a documented contract), with the 5-hour and weekly numbers and the identifiers of the account they belong to, never an email or a token. CUStats for Mac is the first app to read it. `mcc statusline install --all-profiles` keeps those files fresh by putting the status-line shim in the default and every subscription profile at once, and `mcc doctor` and `mcc add` offer it once. The export sends nothing anywhere: it is written on your machine wherever mcc already saves a profile's usage cache. The numbers never step backwards when several sessions of one profile write at once, and after `mcc login` or an in-session `/login` switches a profile to another account, older sessions can no longer put the old account's numbers under the new one. `mcc doctor` now says whether each profile's export is there and fresh.
+
 ### Added
 
 - A usage export for other apps: `~/.mcc/share/usage/<alias>.json` (`default.json` for `~/.claude`), schema `mcc-usage/1`, written wherever mcc saves a profile's usage cache: by the `mcc statusline` shim on every refresh (`source: "statusline"`), `mcc usage --all` (`"live"`) and the `mcc usage --remote` merge (`"remote"`). Each file has the identifiers of the account Claude Code is signed in to (`account_uuid`, `org_uuid`, `org_type`, from the profile's `.claude.json`, for the default profile `~/.claude.json`, completed from `[profiles.<alias>.account]` when that is the same login; `null` when unknown), `measured_at` and `written_at` in ISO-8601 UTC, and the `five_hour` and `seven_day` windows (`used_percentage`, `resets_at`), `null` once reset. It never holds an email, a token or anything from `.credentials.json` or the Keychain. Files are written atomically, `0644` in a `0755` folder. When the identity is in doubt (a state file half written or changing while read), no file is written. `mcc delete` removes a profile's file, even when it stops early; any later command removes a file no profile should have. `mcc rename` moves it, rebuilt as of the rename. `mcc default` removes those of the profiles whose account it changed, and the status-line shim writes nothing for a session it can't show started after that switch. API-key profiles (the default one too), Devin and directories that are no longer profiles get none. The README documents it as a public, additive-only contract, with the JSON Schema in [`docs/mcc-usage-1.schema.json`](docs/mcc-usage-1.schema.json). ([#152](https://github.com/luongnv89/mcc/issues/152))
@@ -274,7 +278,8 @@ The first version of mcc.
 - Access tokens are kept in memory only, sent only to the usage endpoint for their own profile, and never printed, logged or written to disk. Expired tokens are never sent. ([#15](https://github.com/luongnv89/mcc/pull/15))
 - GitHub private vulnerability reporting is enabled, and `contact@luongnv.com` is listed as the security contact. ([#21](https://github.com/luongnv89/mcc/pull/21))
 
-[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/luongnv89/mcc/releases/tag/v0.15.0
 [0.14.0]: https://github.com/luongnv89/mcc/releases/tag/v0.14.0
 [0.13.0]: https://github.com/luongnv89/mcc/releases/tag/v0.13.0
 [0.12.0]: https://github.com/luongnv89/mcc/releases/tag/v0.12.0
