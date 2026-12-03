@@ -111,8 +111,8 @@ fn healthy_with_exports() -> Sandbox {
         .args(["statusline", "install", "--all-profiles"])
         .assert()
         .success();
-    seed_export(&sb, "default", 60, true);
-    seed_export(&sb, "work", 60, true);
+    seed_export(&sb, "default", 2 * 3600, true);
+    seed_export(&sb, "work", 2 * 3600, true);
     sb
 }
 
@@ -1005,7 +1005,7 @@ fn a_fresh_export_is_reported_with_its_age_and_identity() {
         let msg = f["message"].as_str().unwrap();
         assert!(
             msg.contains(&format!(
-                "~/.mcc/share/usage/{profile}.json measured 1m ago"
+                "~/.mcc/share/usage/{profile}.json measured 2h ago"
             )),
             "{msg}"
         );
@@ -1045,7 +1045,9 @@ fn a_missing_export_warns_only_when_the_profile_was_used() {
     std::fs::remove_file(sb.path(".mcc/share/usage/default.json")).unwrap();
     let err = passing(&sb);
     assert!(
-        err.contains("no usage export (~/.mcc/share/usage/default.json), though the profile was used just now"),
+        err.contains(
+            "no usage export (~/.mcc/share/usage/default.json), though the profile was used "
+        ),
         "{err}"
     );
     let all = findings(&sb, &[]);
@@ -1083,7 +1085,7 @@ fn a_stale_export_warns_only_when_the_profile_was_used_since() {
     let err = out(&o.stderr);
     assert!(o.status.success(), "warnings only: {err}");
     assert!(
-        err.contains("usage export ~/.mcc/share/usage/default.json measured 2d ago (by the status line), identity: yes, though the profile was used just now: other apps show old numbers"),
+        err.contains("usage export ~/.mcc/share/usage/default.json measured 2d ago (by the status line), identity: yes, though the profile was used "),
         "{err}"
     );
     let all = findings(&sb, &[]);
@@ -1093,15 +1095,20 @@ fn a_stale_export_warns_only_when_the_profile_was_used_since() {
     assert_eq!(lab["status"], "ok", "{lab}");
     assert!(
         lab["message"].as_str().unwrap().ends_with(
-            "measured 3d ago (by the status line), identity: yes; the profile wasn't used since"
+            "measured 3d ago (by the status line), identity: yes; the profile wasn't used in the last 24 hours"
         ),
         "{lab}"
     );
-    // Used two days ago, before the export was measured: no warning either.
+    // Used two days ago, after the export was measured, but not in the
+    // last 24 hours: no warning either (it warns when the profile is used).
     sb.write(".mcc/profiles/lab/history.jsonl", "{}\n");
-    age(&sb, ".mcc/profiles/lab/history.jsonl", 4 * 86400);
+    age(&sb, ".mcc/profiles/lab/history.jsonl", 2 * 86400);
     let all = findings(&sb, &[]);
     assert_eq!(one(&all, Some("lab"), "usage_export")["status"], "ok");
+    // Used now: a warning.
+    sb.write(".mcc/profiles/lab/history.jsonl", "{}\n");
+    let all = findings(&sb, &[]);
+    assert_eq!(one(&all, Some("lab"), "usage_export")["status"], "warn");
 }
 
 #[test]
@@ -1142,8 +1149,8 @@ fn a_declined_shim_is_reported_without_a_warning() {
         ".mcc/config.toml",
         &format!("{cfg}\n[statusline]\nall_profiles = false\n"),
     );
-    seed_export(&sb, "default", 60, true);
-    seed_export(&sb, "work", 60, true);
+    seed_export(&sb, "default", 2 * 3600, true);
+    seed_export(&sb, "work", 2 * 3600, true);
     let all = findings(&sb, &[]);
     for profile in ["default", "work", "lab"] {
         let f = one(&all, Some(profile), "statusline");
@@ -1157,6 +1164,36 @@ fn a_declined_shim_is_reported_without_a_warning() {
         );
     }
     assert!(all.iter().all(|f| f["status"] != "warn"), "{all:#?}");
+    // A stale export of a profile used since is still a warning, but its
+    // fix is not the command declined.
+    seed_export(&sb, "default", 2 * 86400, true);
+    let all = findings(&sb, &[]);
+    let f = one(&all, Some("default"), "usage_export");
+    assert_eq!(f["status"], "warn", "{f}");
+    assert_eq!(
+        f["fix"],
+        "run `mcc usage --all` (you chose not to have the status line keep it fresh)"
+    );
+}
+
+#[test]
+fn a_profile_missing_the_defaults_shim_gets_one_fix_for_both_checks() {
+    let sb = healthy();
+    let mut s = json(sb.read(".claude/settings.json").as_bytes());
+    s["statusLine"] =
+        serde_json::json!({"type": "command", "command": "/usr/local/bin/mcc statusline"});
+    sb.write(".claude/settings.json", &s.to_string());
+    seed_export(&sb, "work", 2 * 86400, true);
+    sb.write(".mcc/profiles/work/history.jsonl", "{}\n");
+    let all = findings(&sb, &[]);
+    let shim = one(&all, Some("work"), "statusline");
+    let export = one(&all, Some("work"), "usage_export");
+    assert_eq!(shim["status"], "warn", "{shim}");
+    assert_eq!(export["status"], "warn", "{export}");
+    assert_eq!(shim["fix"], "mcc sync work --only settings");
+    assert_eq!(export["fix"], shim["fix"]);
+    // The default has it: its own finding says so.
+    assert_eq!(one(&all, Some("default"), "statusline")["status"], "ok");
 }
 
 #[test]

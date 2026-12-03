@@ -560,7 +560,7 @@ fn check_default(d: &mut Doctor) {
         } else {
             shim_missing(d, &dir.join("settings.json"))
         };
-        check_usage_export(d, statusline::DEFAULT_PROFILE, &dir, shim);
+        check_usage_export(d, statusline::DEFAULT_PROFILE, &dir, &shim);
     }
 }
 
@@ -587,7 +587,7 @@ fn check_profile(d: &mut Doctor, name: &str, p: &Profile) {
     check_drift(d, name, p);
     let shim = check_statusline(d, name, p);
     if usage_export::exported(d.paths, d.cfg, name) {
-        check_usage_export(d, name, &p.dir, shim);
+        check_usage_export(d, name, &p.dir, &shim);
     }
 }
 
@@ -1191,11 +1191,14 @@ fn check_drift(d: &mut Doctor, name: &str, p: &Profile) {
 
 /// Whether the `mcc statusline` shim runs in a profile, which keeps its
 /// usage export fresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Shim {
     Set,
-    /// Not set: `mcc statusline install --all-profiles` adds it.
-    Missing,
+    /// Not set; the command the `statusline` check gave to set it.
+    Missing(String),
+    /// Not set, and the user said no to setting it in every profile
+    /// (`[statusline] all_profiles = false`).
+    Declined,
     /// The profile's settings overlay sets a statusLine of its own, which
     /// `--all-profiles` skips (`mcc sync` would put it back).
     Own,
@@ -1209,7 +1212,8 @@ enum Shim {
 fn check_statusline(d: &mut Doctor, name: &str, p: &Profile) -> Shim {
     let in_default = statusline::shim_set_in(&d.paths.default_dir.join("settings.json"));
     if !in_default && p.is_api_key() {
-        return Shim::Missing;
+        // No finding, as before; API-key profiles have no usage export.
+        return Shim::Missing(String::new());
     }
     let settings = p.dir.join("settings.json");
     if statusline::shim_set_in(&settings) {
@@ -1233,6 +1237,13 @@ fn check_statusline(d: &mut Doctor, name: &str, p: &Profile) -> Shim {
     }
     let excluded = d.cfg.sync.exclude.iter().any(|g| g == "settings");
     let conflict = !excluded && settings_conflict(d, &p.dir);
+    let fix = if excluded {
+        "mcc statusline install --yes".to_string()
+    } else if conflict {
+        format!("mcc sync {name} --only settings --force")
+    } else {
+        format!("mcc sync {name} --only settings")
+    };
     d.push_cmd(
         "statusline",
         Level::Warn,
@@ -1245,15 +1256,9 @@ fn check_statusline(d: &mut Doctor, name: &str, p: &Profile) -> Shim {
                 ""
             }
         ),
-        if excluded {
-            "mcc statusline install --yes".into()
-        } else if conflict {
-            format!("mcc sync {name} --only settings --force")
-        } else {
-            format!("mcc sync {name} --only settings")
-        },
+        fix.clone(),
     );
-    Shim::Missing
+    Shim::Missing(fix)
 }
 
 /// The shim is in neither the default's settings nor this subscription
@@ -1272,44 +1277,63 @@ fn shim_missing(d: &mut Doctor, settings: &Path) -> Shim {
                 "{what} (you chose not to install it everywhere: [statusline] all_profiles = false)"
             ),
         );
-    } else {
-        d.push_cmd("statusline", Level::Warn, what, INSTALL_ALL.into());
+        return Shim::Declined;
     }
-    Shim::Missing
+    d.push_cmd("statusline", Level::Warn, what, INSTALL_ALL.into());
+    Shim::Missing(INSTALL_ALL.into())
 }
 
 /// What puts the shim in every subscription profile (#154).
 const INSTALL_ALL: &str = "mcc statusline install --all-profiles";
 
+/// How a stale or missing export is refreshed, by the shim's state.
+const REFRESH_SET: &str = "start the profile in Claude Code: the status line rewrites it on each refresh once Claude Code shows the 5-hour and weekly limits (or run `mcc usage --all`)";
+const REFRESH_DECLINED: &str =
+    "run `mcc usage --all` (you chose not to have the status line keep it fresh)";
+const REFRESH_OWN: &str = "the profile's settings overlay sets its own statusLine, so the shim doesn't run there: run `mcc usage --all`, or remove statusLine from the overlay and run `mcc statusline install --all-profiles`";
+
 /// An export older than this is stale when the profile was used within it.
 const EXPORT_STALE: chrono::Duration = chrono::Duration::hours(24);
+
+/// What `mcc doctor` reads of an export: no identifier is kept, only
+/// whether it is there. `source` stays text, so a value a later mcc adds
+/// (fields and values are only ever added) is shown, not refused.
+#[derive(serde::Deserialize)]
+struct ExportSeen {
+    schema: String,
+    alias: String,
+    #[serde(default)]
+    account_uuid: Option<String>,
+    #[serde(default)]
+    org_uuid: Option<String>,
+    measured_at: String,
+    source: String,
+}
+
+impl ExportSeen {
+    /// Whether it names the account and its organization.
+    fn identified(&self) -> bool {
+        let known = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.is_empty());
+        known(&self.account_uuid) && known(&self.org_uuid)
+    }
+}
 
 /// The usage export other apps read (#152): there, a valid `mcc-usage/1`
 /// file of this profile, how old its numbers are (`measured_at`) and
 /// whether it names the account (yes or no: never its identifiers). A
 /// warning when it is missing or older than [`EXPORT_STALE`] though the
 /// profile was used within that time ([`metrics::last_activity`] of `dir`,
-/// read only then); never a problem. Reads the export alone: never a state
-/// file, a token or an email, and writes nothing.
-fn check_usage_export(d: &mut Doctor, alias: &str, dir: &Path, shim: Shim) {
+/// read only then), or invalid; never a problem. The fix is the one the
+/// `statusline` check gave when the shim is missing. Reads the export
+/// alone: never a state file, a token or an email, and writes nothing.
+fn check_usage_export(d: &mut Doctor, alias: &str, dir: &Path, shim: &Shim) {
     let path = usage_export::path(d.paths, alias);
     let shown = d.show(&path);
-    let refresh = |d: &mut Doctor, level: Level, msg: String| {
-        match shim {
-        Shim::Missing => d.push_cmd("usage_export", level, msg, INSTALL_ALL.into()),
-        Shim::Set => d.push_manual(
-            "usage_export",
-            level,
-            msg,
-            "start the profile in Claude Code: the status line rewrites it on each refresh once Claude Code shows the 5-hour and weekly limits (or run `mcc usage --all`)".into(),
-        ),
-        Shim::Own => d.push_manual(
-            "usage_export",
-            level,
-            msg,
-            "the profile's settings overlay sets its own statusLine, so the shim doesn't run there: run `mcc usage --all`, or remove statusLine from the overlay and run `mcc statusline install --all-profiles`".into(),
-        ),
-    }
+    let refresh = |d: &mut Doctor, msg: String| match shim {
+        Shim::Missing(cmd) => d.push_cmd("usage_export", Level::Warn, msg, cmd.clone()),
+        Shim::Set => d.push_manual("usage_export", Level::Warn, msg, REFRESH_SET.into()),
+        Shim::Declined => d.push_manual("usage_export", Level::Warn, msg, REFRESH_DECLINED.into()),
+        Shim::Own => d.push_manual("usage_export", Level::Warn, msg, REFRESH_OWN.into()),
     };
     let now = Utc::now();
     let used_recently = || {
@@ -1348,7 +1372,6 @@ fn check_usage_export(d: &mut Doctor, alias: &str, dir: &Path, shim: Shim) {
         match used_recently() {
             Some(used) => refresh(
                 d,
-                Level::Warn,
                 format!(
                     "no usage export ({shown}), though the profile was used {}: other apps can't show its usage",
                     ago(used)
@@ -1359,7 +1382,7 @@ fn check_usage_export(d: &mut Doctor, alias: &str, dir: &Path, shim: Shim) {
                 Level::Ok,
                 format!(
                     "no usage export yet ({shown}): {}",
-                    if shim == Shim::Set {
+                    if *shim == Shim::Set {
                         "the status line writes it in the profile's next session"
                     } else {
                         "`mcc usage --all` writes it, or the status line once it is set"
@@ -1369,20 +1392,15 @@ fn check_usage_export(d: &mut Doctor, alias: &str, dir: &Path, shim: Shim) {
         }
         return;
     };
-    let identity = if export
-        .account_uuid
-        .as_deref()
-        .is_some_and(|s| !s.is_empty())
-        && export.org_uuid.as_deref().is_some_and(|s| !s.is_empty())
-    {
-        "identity: yes"
-    } else {
-        "identity: no (the account's identifiers are unknown)"
-    };
     let summary = format!(
-        "usage export {shown} measured {} ({}), {identity}",
+        "usage export {shown} measured {} ({}), {}",
         ago(measured),
-        source_name(export.source)
+        source_name(&export.source),
+        if export.identified() {
+            "identity: yes"
+        } else {
+            "identity: no (it doesn't name both the account and its organization)"
+        }
     );
     if now - measured <= EXPORT_STALE {
         d.push("usage_export", Level::Ok, summary);
@@ -1391,7 +1409,6 @@ fn check_usage_export(d: &mut Doctor, alias: &str, dir: &Path, shim: Shim) {
     match used_recently() {
         Some(used) => refresh(
             d,
-            Level::Warn,
             format!(
                 "{summary}, though the profile was used {}: other apps show old numbers",
                 ago(used)
@@ -1400,15 +1417,15 @@ fn check_usage_export(d: &mut Doctor, alias: &str, dir: &Path, shim: Shim) {
         None => d.push(
             "usage_export",
             Level::Ok,
-            format!("{summary}; the profile wasn't used since"),
+            format!("{summary}; the profile wasn't used in the last 24 hours"),
         ),
     }
 }
 
 /// The export in `bytes` and its `measured_at`, when it is an
 /// `mcc-usage/1` export of `alias` with a valid time.
-fn valid_export(bytes: &[u8], alias: &str) -> Option<(usage_export::Export, DateTime<Utc>)> {
-    let e: usage_export::Export = serde_json::from_slice(bytes).ok()?;
+fn valid_export(bytes: &[u8], alias: &str) -> Option<(ExportSeen, DateTime<Utc>)> {
+    let e: ExportSeen = serde_json::from_slice(bytes).ok()?;
     if e.schema != usage_export::SCHEMA || e.alias != alias {
         return None;
     }
@@ -1418,11 +1435,13 @@ fn valid_export(bytes: &[u8], alias: &str) -> Option<(usage_export::Export, Date
     Some((e, measured))
 }
 
-fn source_name(s: usage_export::Source) -> &'static str {
+fn source_name(s: &str) -> String {
     match s {
-        usage_export::Source::Statusline => "by the status line",
-        usage_export::Source::Live => "by `mcc usage --all`",
-        usage_export::Source::Remote => "by `mcc usage --remote`",
+        "statusline" => "by the status line".into(),
+        "live" => "by `mcc usage --all`".into(),
+        "remote" => "by `mcc usage --remote`".into(),
+        other if !super::has_control(other) => format!("source \"{other}\""),
+        _ => "source unknown".into(),
     }
 }
 
@@ -1632,6 +1651,11 @@ export CLAUDE_CONFIG_DIR=$HOME/.claude-work
         assert!(valid_export(export("w", "mcc-usage/2", t).as_bytes(), "w").is_none());
         assert!(valid_export(export("w", "mcc-usage/1", "yesterday").as_bytes(), "w").is_none());
         assert!(valid_export(b"[]", "w").is_none());
+        // A source a later mcc adds is shown, not refused.
+        let later = export("w", "mcc-usage/1", t).replace("\"live\"", "\"cloud\"");
+        let (e, _) = valid_export(later.as_bytes(), "w").unwrap();
+        assert_eq!(source_name(&e.source), "source \"cloud\"");
+        assert!(!e.identified());
     }
 
     #[test]
