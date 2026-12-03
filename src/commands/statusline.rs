@@ -107,15 +107,15 @@ pub fn render(paths: &Paths, prefix: bool) -> Result<()> {
             let identity = (!skip && !own_login)
                 .then(|| crate::usage_export::session_identity(paths, &cfg, name))
                 .flatten();
-            if let Some(m) = identity
-                .as_ref()
-                .and_then(crate::usage_export::MeasuredBy::of)
-            {
-                m.stamp(&mut usage);
+            if let Some(identity) = &identity {
+                crate::usage_export::stamp(&mut usage, identity);
             }
             // Best effort: a full disk must not blank the status line.
+            // Merged with what another session wrote (#153): numbers never
+            // step backwards within a window. One small read, no lock.
+            let path = paths.profile_state_dir(name).join(USAGE_FILE);
             if !skip
-                && write_json(&paths.profile_state_dir(name).join(USAGE_FILE), &usage).is_ok()
+                && let Ok(usage) = crate::usage_export::save_cache(&path, usage, now)
                 && let Some(identity) = &identity
             {
                 // The public export other apps read (#152).

@@ -1248,8 +1248,11 @@ pub fn save_point(
     if let Some(m) = &u.measured_by {
         m.stamp(&mut record);
     }
-    match crate::commands::statusline::write_json(&path, &record) {
-        Ok(()) => {
+    // Through the cache merge (#153), but a point from elsewhere names no
+    // organization type, so it replaces the cache's windows, as before; its
+    // export (`Guard::Borrowed`) replaces the export's too.
+    match crate::usage_export::save_cache(&path, record, Utc::now()) {
+        Ok(record) => {
             crate::log::write(
                 "INFO",
                 &format!("usage {name}: newer numbers of its account saved to the cache"),
@@ -1289,14 +1292,18 @@ pub fn save_to_cache(
             continue;
         };
         if !t.api_key {
-            u.measured_by = lookup.measured_by(paths, cfg, &t.name);
-            if let Some(m) = &u.measured_by {
-                m.stamp(&mut record);
+            let identity = lookup.measured_identity(paths, cfg, &t.name);
+            u.measured_by = identity
+                .as_ref()
+                .and_then(crate::usage_export::MeasuredBy::of);
+            if let Some(identity) = &identity {
+                crate::usage_export::stamp(&mut record, identity);
             }
         }
         let path = paths.profile_state_dir(&t.name).join(USAGE_FILE);
-        match crate::commands::statusline::write_json(&path, &record) {
-            Ok(()) => {
+        // Merged with what the status line cached (#153).
+        match crate::usage_export::save_cache(&path, record, now) {
+            Ok(record) => {
                 crate::log::write("INFO", &format!("usage {}: saved to the cache", t.name));
                 if !t.api_key {
                     export(

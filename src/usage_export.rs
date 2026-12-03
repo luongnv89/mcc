@@ -42,6 +42,10 @@
 //! that left the cache in place would get wrong. A cache written by an
 //! older mcc carries no account, so it is never exported.
 //!
+//! Every writer merges the cache and the export with what is already there
+//! ([`save_cache`], [`merge_record`]), so that within one account the
+//! numbers never step backwards inside a window (#153).
+//!
 //! The contract (README, `docs/mcc-usage-1.schema.json`): fields are only
 //! ever added; a change that breaks readers bumps the `schema` major.
 
@@ -451,7 +455,10 @@ pub fn write(
     if borrowed && !MeasuredBy::of_record(record).is_some_and(|m| m.is_exactly(&identity)) {
         return Ok(());
     }
-    write_as(paths, alias, &identity, record, source, now)
+    // Numbers measured elsewhere replace the export, never merge (#153):
+    // their organization type is not known, and their cache write replaced
+    // the cache's numbers too.
+    write_as(paths, alias, &identity, record, source, now, !borrowed)
 }
 
 /// What [`write`] checks before it writes.
@@ -488,7 +495,15 @@ pub fn write_for_session(
     record: &Value,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    write_as(paths, alias, identity, record, Source::Statusline, now)
+    write_as(
+        paths,
+        alias,
+        identity,
+        record,
+        Source::Statusline,
+        now,
+        true,
+    )
 }
 
 fn write_as(
@@ -498,11 +513,328 @@ fn write_as(
     record: &Value,
     source: Source,
     now: DateTime<Utc>,
+    merge: bool,
 ) -> Result<()> {
     let Some(export) = build(alias, identity, record, source, now) else {
         return Ok(());
     };
-    save(paths, &export)
+    if !merge {
+        return save(paths, &export);
+    }
+    let stored =
+        read_small(&path(paths, alias)).and_then(|b| serde_json::from_slice::<Export>(&b).ok());
+    save(paths, &merge_export(stored.as_ref(), export, now))
+}
+
+// ---------------------------------------------------------------------------
+// Numbers that never step backwards within a window (#153)
+// ---------------------------------------------------------------------------
+//
+// Several Claude Code sessions on one profile (and `mcc usage --all`) write
+// the same cache and export, each with what it saw last; a session that
+// refreshed a little earlier would write lower numbers back. Usage only
+// rises inside a window, so each writer reads what is there and merges it
+// with what it is about to write, per window:
+//
+// - the same `resets_at` (the same window; resets less than
+//   [`SAME_WINDOW`] apart are one, as two writers may round it apart): the
+//   higher `used_percentage`;
+// - a later `resets_at` (a new window): the new one;
+// - an earlier `resets_at` (an old window): ignored, the stored one stays;
+// - one side without that window, or without a reset time: the incoming
+//   side, except that a stored window still current at `now` is kept when
+//   the incoming side has none.
+//
+// Stored numbers win over incoming ones only while the stored file's time
+// (`updated_at`, `measured_at`) is at most [`MERGE_MAX_AGE`] older than the
+// incoming numbers' and than `now` (and not later than `now`). While a file carries
+// stored numbers its time stays as it was: so numbers that should not be
+// there (a session still signed in to the old account after a `/login`,
+// whose numbers are stamped with the new one) give way within that time
+// once their writer stops, as they did before #153 at the next write.
+// Otherwise the time only moves forward, never past `now`.
+//
+// Only ever within one account: both sides must name the same account,
+// organization and organization type (a plan change starts over), all
+// known. Otherwise, or when the stored file can't be read, the incoming
+// numbers replace it, as before #153: a merge never puts one account's
+// numbers under another's name. The points the `--remote` merge saves
+// (another machine's or another profile's numbers, whose organization
+// type is not known) never merge, in the cache (they name no `org_type`)
+// or in the export ([`Guard::Borrowed`], and `source` `remote` on either
+// side): they replace what is there, as before.
+//
+// No lock: a read, a merge and the same atomic write as before. Two writers
+// racing may still lose one's merge (the last rename wins), never more.
+
+/// A file read for a merge is at most this big (the cache and the export
+/// are a few hundred bytes): anything bigger is not one, and is replaced.
+const MERGE_READ_MAX: u64 = 64 * 1024;
+
+/// Resets this close are the same window: the usage API gives fractions of
+/// a second, which the cache cuts, where Claude Code's status line gives
+/// whole seconds. Two windows of one kind are at least 5 hours apart.
+const SAME_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Stored numbers older than this (by their file's time, against the
+/// incoming numbers') no longer win: the incoming ones replace them.
+const MERGE_MAX_AGE: chrono::Duration = chrono::Duration::minutes(10);
+
+/// The cache key (#153) next to [`MeasuredBy`]'s: the organization type of
+/// the account that measured a record's numbers, so a plan change within a
+/// window is never merged with the old plan's numbers. Local only: it does
+/// not travel with the numbers to another machine.
+const ORG_TYPE_KEY: &str = "org_type";
+
+/// The contents of `path` when it is a regular file of at most
+/// [`MERGE_READ_MAX`] bytes. Opened without blocking, so a FIFO put there
+/// can't hold up the status line.
+fn read_small(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MERGE_READ_MAX + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= MERGE_READ_MAX).then_some(bytes)
+}
+
+/// One window, as the merge compares it.
+#[derive(Debug, Clone, Copy)]
+struct Point {
+    used_percentage: f64,
+    resets_at: Option<DateTime<Utc>>,
+}
+
+/// What the merge of one window keeps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Keep {
+    /// The incoming window as it is (`None` included).
+    Incoming,
+    /// The stored window as it is.
+    Stored,
+    /// The incoming window, with this (the higher, stored) percentage.
+    Higher(f64),
+}
+
+impl Keep {
+    /// Whether it keeps stored numbers.
+    fn stored(self) -> bool {
+        self != Keep::Incoming
+    }
+}
+
+/// The merge of one window, `stored` and `incoming` being the same
+/// account's (see above).
+fn keep(stored: Option<Point>, incoming: Option<Point>, now: DateTime<Utc>) -> Keep {
+    let Some(s) = stored else {
+        return Keep::Incoming;
+    };
+    let Some(s_reset) = s.resets_at else {
+        return Keep::Incoming;
+    };
+    let current = s_reset > now;
+    let Some(i) = incoming else {
+        return if current {
+            Keep::Stored
+        } else {
+            Keep::Incoming
+        };
+    };
+    let Some(i_reset) = i.resets_at else {
+        return Keep::Incoming;
+    };
+    if (i_reset - s_reset).abs() < SAME_WINDOW {
+        if s.used_percentage > i.used_percentage {
+            Keep::Higher(s.used_percentage)
+        } else {
+            Keep::Incoming
+        }
+    } else if i_reset < s_reset && current {
+        Keep::Stored
+    } else {
+        Keep::Incoming
+    }
+}
+
+/// Whether stored numbers measured at `stored` may still win over
+/// incoming ones measured at `incoming`: at most [`MERGE_MAX_AGE`] older
+/// than both them and `now` (so a file whose incoming time was itself held
+/// back can't keep them longer), and not later than `now`.
+fn fresh(
+    stored: Option<DateTime<Utc>>,
+    incoming: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    matches!((stored, incoming), (Some(s), Some(i)) if s <= now && now - s <= MERGE_MAX_AGE && i - s <= MERGE_MAX_AGE)
+}
+
+/// The merged file's time: the stored one while stored numbers are kept,
+/// else the later of the two; never later than `now`. `None` to leave the
+/// incoming one as it is.
+fn merged_time(
+    stored: Option<DateTime<Utc>>,
+    incoming: Option<DateTime<Utc>>,
+    kept_stored: bool,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let (s, i) = (stored?, incoming?);
+    let t = if kept_stored { s } else { s.max(i) };
+    let t = t.min(now);
+    (t != i).then_some(t)
+}
+
+/// A cache record's window `key` as a [`Point`]: `None` when it has no
+/// percentage.
+fn record_point(record: &Value, key: &str) -> Option<Point> {
+    let w = record.get(key)?;
+    Some(Point {
+        used_percentage: w.get("used_percentage")?.as_f64()?,
+        resets_at: w.get("resets_at").and_then(crate::usage::timestamp),
+    })
+}
+
+/// The account, organization and organization type a cache record names,
+/// when it names all three.
+fn record_account(record: &Value) -> Option<(&str, &str, &str)> {
+    let text = |key: &str| record.get(key)?.as_str().filter(|s| !s.is_empty());
+    Some((
+        text("account_uuid")?,
+        text("org_uuid")?,
+        text(ORG_TYPE_KEY)?,
+    ))
+}
+
+/// Put in the cache `record` the account that measured its numbers:
+/// [`MeasuredBy`] (when its UUID is known) and, for the merge (#153), its
+/// organization type.
+pub fn stamp(record: &mut Value, identity: &Identity) {
+    let Some(m) = MeasuredBy::of(identity) else {
+        return;
+    };
+    m.stamp(record);
+    if let (Some(t), Some(map)) = (&identity.org_type, record.as_object_mut()) {
+        map.insert(ORG_TYPE_KEY.into(), Value::from(t.clone()));
+    }
+}
+
+/// The cache record to write: `incoming`, merged window by window with
+/// `stored` (the record there now) when both are the same account's. It is
+/// `incoming` but for its windows and its `updated_at`, so whatever else
+/// `stored` has (another machine's time beside its numbers) is not kept.
+pub fn merge_record(stored: Option<&Value>, mut incoming: Value, now: DateTime<Utc>) -> Value {
+    let Some(stored) = stored else {
+        return incoming;
+    };
+    let same = record_account(stored).is_some_and(|s| record_account(&incoming) == Some(s));
+    if !same {
+        return incoming;
+    }
+    let time = |r: &Value| r.get("updated_at").and_then(crate::usage::timestamp);
+    let (s_time, i_time) = (time(stored), time(&incoming));
+    let fresh = fresh(s_time, i_time, now);
+    let mut kept_stored = false;
+    for key in ["five_hour", "seven_day"] {
+        let k = if fresh {
+            keep(record_point(stored, key), record_point(&incoming, key), now)
+        } else {
+            Keep::Incoming
+        };
+        kept_stored |= k.stored();
+        let merged = match k {
+            Keep::Incoming => continue,
+            Keep::Stored => stored.get(key).cloned().unwrap_or(Value::Null),
+            Keep::Higher(p) => {
+                let mut w = incoming.get(key).cloned().unwrap_or(Value::Null);
+                if let Some(map) = w.as_object_mut() {
+                    map.insert("used_percentage".into(), Value::from(p));
+                }
+                w
+            }
+        };
+        if let Some(map) = incoming.as_object_mut() {
+            map.insert(key.into(), merged);
+        }
+    }
+    if let Some(t) = merged_time(s_time, i_time, kept_stored, now)
+        && let Some(map) = incoming.as_object_mut()
+    {
+        map.insert("updated_at".into(), Value::from(iso(t)));
+    }
+    incoming
+}
+
+/// Write the cache `record` to `path` (a profile's `usage.json`), merged
+/// with the one there ([`merge_record`]); returns what was written, for its
+/// export.
+pub fn save_cache(path: &Path, record: Value, now: DateTime<Utc>) -> Result<Value> {
+    let stored = read_small(path).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let merged = merge_record(stored.as_ref(), record, now);
+    crate::commands::statusline::write_json(path, &merged)?;
+    Ok(merged)
+}
+
+/// The export to write: `incoming`, merged window by window with `stored`
+/// (the export there now) when both name the same account, organization
+/// and organization type, all known, and neither is a `--remote` point.
+/// `source` and `written_at` are the incoming writer's.
+fn merge_export(stored: Option<&Export>, mut incoming: Export, now: DateTime<Utc>) -> Export {
+    let Some(stored) = stored else {
+        return incoming;
+    };
+    let known =
+        |e: &Export| e.account_uuid.is_some() && e.org_uuid.is_some() && e.org_type.is_some();
+    let same = known(stored)
+        && stored.account_uuid == incoming.account_uuid
+        && stored.org_uuid == incoming.org_uuid
+        && stored.org_type == incoming.org_type
+        && stored.source != Source::Remote
+        && incoming.source != Source::Remote;
+    if !same {
+        return incoming;
+    }
+    let time = |s: &str| crate::usage::timestamp(&Value::from(s));
+    let (s_time, i_time) = (time(&stored.measured_at), time(&incoming.measured_at));
+    let fresh = fresh(s_time, i_time, now);
+    let point = |w: &Option<ExportWindow>| {
+        w.as_ref().map(|w| Point {
+            used_percentage: w.used_percentage,
+            resets_at: w
+                .resets_at
+                .as_deref()
+                .and_then(|s| crate::usage::timestamp(&Value::from(s))),
+        })
+    };
+    let mut kept_stored = false;
+    let mut merge = |s: &Option<ExportWindow>, i: &mut Option<ExportWindow>| {
+        let k = if fresh {
+            keep(point(s), point(i), now)
+        } else {
+            Keep::Incoming
+        };
+        kept_stored |= k.stored();
+        match k {
+            Keep::Incoming => {}
+            Keep::Stored => *i = s.clone(),
+            Keep::Higher(p) => {
+                if let Some(w) = i.as_mut() {
+                    w.used_percentage = p;
+                }
+            }
+        }
+    };
+    merge(&stored.five_hour, &mut incoming.five_hour);
+    merge(&stored.seven_day, &mut incoming.seven_day);
+    if let Some(t) = merged_time(s_time, i_time, kept_stored, now) {
+        incoming.measured_at = iso(t);
+    }
+    incoming
 }
 
 /// The account that measured a cache record's numbers, as the record
@@ -592,16 +924,14 @@ impl Lookup {
     }
 
     /// The account that measured `alias`'s numbers got since this lookup
-    /// started, for its cache record: its identity read now, when the
-    /// lookup vouches for it and its UUID is known.
-    pub fn measured_by(&self, paths: &Paths, cfg: &Config, alias: &str) -> Option<MeasuredBy> {
+    /// started, for its cache record ([`stamp`]): its identity read now,
+    /// when the lookup vouches for it.
+    pub fn measured_identity(&self, paths: &Paths, cfg: &Config, alias: &str) -> Option<Identity> {
         if !exported(paths, cfg, alias) {
             return None;
         }
         let now = identity(paths, cfg, alias, false)?;
-        self.vouches_for(paths, alias, &now)
-            .then(|| MeasuredBy::of(&now))
-            .flatten()
+        self.vouches_for(paths, alias, &now).then_some(now)
     }
 
     /// Whether numbers got since this lookup started are `alias`'s account
@@ -1374,9 +1704,540 @@ mod tests {
         borrowed(&record);
         assert!(out.exists());
         // What a lookup vouches for is what the record names.
-        assert_eq!(lookup.measured_by(&paths, &cfg, "default"), Some(b));
+        assert_eq!(
+            lookup
+                .measured_identity(&paths, &cfg, "default")
+                .as_ref()
+                .and_then(MeasuredBy::of),
+            Some(b)
+        );
         std::fs::write(&paths.default_json, ACC_A).unwrap();
-        assert_eq!(lookup.measured_by(&paths, &cfg, "default"), None);
+        assert_eq!(lookup.measured_identity(&paths, &cfg, "default"), None);
+    }
+
+    // -- #153: numbers never step backwards within a window ----------------
+
+    fn ident(account: &str, org: &str, org_type: &str) -> Identity {
+        Identity {
+            account_uuid: Some(account.into()),
+            org_uuid: Some(org.into()),
+            org_type: Some(org_type.into()),
+        }
+    }
+
+    /// A cache record as the shim writes it, measured at `measured`, each
+    /// window `(used_percentage, resets_at epoch seconds)`, stamped with
+    /// `by` when given.
+    fn rec(
+        measured: DateTime<Utc>,
+        five: Option<(f64, i64)>,
+        seven: Option<(f64, i64)>,
+        by: Option<&Identity>,
+    ) -> Value {
+        let w = |x: Option<(f64, i64)>| {
+            x.map_or(
+                Value::Null,
+                |(p, r)| json!({"used_percentage": p, "resets_at": r}),
+            )
+        };
+        let mut r = json!({
+            "profile": "work",
+            "updated_at": iso(measured),
+            "five_hour": w(five),
+            "seven_day": w(seven),
+        });
+        if let Some(by) = by {
+            stamp(&mut r, by);
+        }
+        r
+    }
+
+    fn pct(r: &Value, key: &str) -> Option<f64> {
+        r.get(key)?.get("used_percentage")?.as_f64()
+    }
+
+    #[test]
+    fn out_of_order_writes_in_one_window_keep_the_higher_numbers() {
+        let now = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let (r5, r7) = (
+            (now + chrono::Duration::hours(2)).timestamp(),
+            (now + chrono::Duration::days(3)).timestamp(),
+        );
+        // Session 1 wrote 40/60 at 10:00; session 2, which refreshed a
+        // little earlier, writes 35/55 after it (measured 09:59).
+        let stored = rec(now, Some((40.0, r5)), Some((60.0, r7)), Some(&a));
+        let late = now - chrono::Duration::minutes(1);
+        let incoming = rec(late, Some((35.0, r5)), Some((55.0, r7)), Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(
+            (pct(&m, "five_hour"), pct(&m, "seven_day")),
+            (Some(40.0), Some(60.0))
+        );
+        assert_eq!(m["five_hour"]["resets_at"], r5);
+        assert_eq!(
+            m["updated_at"],
+            iso(now),
+            "the measuring time only moves forward"
+        );
+        // Higher numbers in the same window win, whichever side has them.
+        let incoming = rec(now, Some((45.0, r5)), Some((50.0, r7)), Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(
+            (pct(&m, "five_hour"), pct(&m, "seven_day")),
+            (Some(45.0), Some(60.0))
+        );
+        // The same reset given as RFC 3339 (`mcc usage --all`'s other
+        // writers) is the same window.
+        let mut incoming = rec(now, Some((10.0, r5)), None, Some(&a));
+        incoming["five_hour"]["resets_at"] = json!(iso(DateTime::from_timestamp(r5, 0).unwrap()));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(pct(&m, "five_hour"), Some(40.0));
+    }
+
+    #[test]
+    fn a_new_window_replaces_the_old_one_and_an_older_one_is_ignored() {
+        let now = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r5 = (now + chrono::Duration::minutes(10)).timestamp();
+        let r7 = (now + chrono::Duration::days(3)).timestamp();
+        let stored = rec(now, Some((90.0, r5)), Some((60.0, r7)), Some(&a));
+        // The 5-hour window reset: a later `resets_at`, a lower number.
+        let next = r5 + 5 * 3600;
+        let incoming = rec(now, Some((3.0, next)), Some((60.0, r7)), Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(pct(&m, "five_hour"), Some(3.0));
+        assert_eq!(m["five_hour"]["resets_at"], next);
+        // A session still on the old window writes after that: ignored.
+        let newer = m;
+        let incoming = rec(now, Some((95.0, r5)), Some((61.0, r7)), Some(&a));
+        let m = merge_record(Some(&newer), incoming, now);
+        assert_eq!(pct(&m, "five_hour"), Some(3.0));
+        assert_eq!(m["five_hour"]["resets_at"], next);
+        // ...while its other window, the same one, still counts.
+        assert_eq!(pct(&m, "seven_day"), Some(61.0));
+    }
+
+    #[test]
+    fn a_null_window_on_one_side_takes_the_others_while_it_is_current() {
+        let now = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r5 = (now + chrono::Duration::hours(2)).timestamp();
+        let r7 = (now + chrono::Duration::days(3)).timestamp();
+        // The incoming record has no 5-hour window: the stored one stays.
+        let stored = rec(now, Some((40.0, r5)), Some((60.0, r7)), Some(&a));
+        let incoming = rec(now, None, Some((61.0, r7)), Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(
+            (pct(&m, "five_hour"), pct(&m, "seven_day")),
+            (Some(40.0), Some(61.0))
+        );
+        // The stored record had none: the incoming one is taken.
+        let stored = rec(now, None, Some((60.0, r7)), Some(&a));
+        let incoming = rec(now, Some((5.0, r5)), Some((59.0, r7)), Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(
+            (pct(&m, "five_hour"), pct(&m, "seven_day")),
+            (Some(5.0), Some(60.0))
+        );
+        // A stored window that has reset is not brought back.
+        let gone = (now - chrono::Duration::minutes(1)).timestamp();
+        let stored = rec(now, Some((40.0, gone)), Some((60.0, r7)), Some(&a));
+        let incoming = rec(now, None, Some((60.0, r7)), Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(m["five_hour"], Value::Null);
+        // Nor one without a reset time: no window to compare.
+        let mut stored = rec(now, None, Some((60.0, r7)), Some(&a));
+        stored["five_hour"] = json!({"used_percentage": 80.0, "resets_at": null});
+        let incoming = rec(now, Some((5.0, r5)), None, Some(&a));
+        let m = merge_record(Some(&stored), incoming.clone(), now);
+        assert_eq!(pct(&m, "five_hour"), Some(5.0));
+        let incoming = rec(now, None, None, Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(m["five_hour"], Value::Null);
+        assert_eq!(pct(&m, "seven_day"), Some(60.0));
+    }
+
+    #[test]
+    fn numbers_of_another_account_or_plan_are_never_merged() {
+        let now = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r5 = (now + chrono::Duration::hours(2)).timestamp();
+        let stored = rec(now, Some((90.0, r5)), None, Some(&a));
+        // Same window, another account, organization or plan: the incoming
+        // numbers, as they are.
+        for other in [
+            ident("acc-b", "org-a", "claude_max"),
+            ident("acc-a", "org-b", "claude_max"),
+            ident("acc-a", "org-a", "claude_pro"),
+        ] {
+            let incoming = rec(now, Some((10.0, r5)), None, Some(&other));
+            let m = merge_record(Some(&stored), incoming, now);
+            assert_eq!(pct(&m, "five_hour"), Some(10.0), "{other:?}");
+            assert_eq!(m["account_uuid"], other.account_uuid.unwrap().as_str());
+        }
+        // Either side naming no account (an older mcc's cache, a session
+        // whose login is its own, a point from another machine): in doubt.
+        let unstamped = rec(now, Some((90.0, r5)), None, None);
+        let incoming = rec(now, Some((10.0, r5)), None, Some(&a));
+        assert_eq!(
+            pct(&merge_record(Some(&unstamped), incoming, now), "five_hour"),
+            Some(10.0)
+        );
+        let incoming = rec(now, Some((10.0, r5)), None, None);
+        assert_eq!(
+            pct(&merge_record(Some(&stored), incoming, now), "five_hour"),
+            Some(10.0)
+        );
+        let mut remote = rec(now, Some((10.0, r5)), None, None);
+        MeasuredBy::of(&a).unwrap().stamp(&mut remote);
+        assert_eq!(
+            pct(&merge_record(Some(&stored), remote, now), "five_hour"),
+            Some(10.0)
+        );
+        // A partial identity is never stamped as a merge key.
+        let mut r = json!({});
+        stamp(
+            &mut r,
+            &Identity {
+                account_uuid: None,
+                ..a.clone()
+            },
+        );
+        assert_eq!(r, json!({}));
+    }
+
+    #[test]
+    fn the_merged_record_keeps_nothing_else_of_the_stored_one() {
+        // Another machine's time beside its numbers (#130) goes when the
+        // status line writes, merged or not: `local_failure` relies on it.
+        let now = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r5 = (now + chrono::Duration::hours(2)).timestamp();
+        let mut stored = rec(now, Some((40.0, r5)), None, Some(&a));
+        stored["own_updated_at"] = json!(iso(now));
+        stored["extra"] = json!(1);
+        let incoming = rec(now, Some((30.0, r5)), None, Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(pct(&m, "five_hour"), Some(40.0));
+        assert!(
+            m.get("own_updated_at").is_none() && m.get("extra").is_none(),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn save_cache_merges_with_the_file_and_replaces_one_it_cannot_read() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("state/work/usage.json");
+        let now = Utc::now();
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r5 = (now + chrono::Duration::hours(2)).timestamp();
+        save_cache(&f, rec(now, Some((40.0, r5)), None, Some(&a)), now).unwrap();
+        let w = save_cache(&f, rec(now, Some((30.0, r5)), None, Some(&a)), now).unwrap();
+        assert_eq!(pct(&w, "five_hour"), Some(40.0));
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
+        assert_eq!(on_disk, w);
+        // Garbage, or a file far bigger than a cache record: replaced.
+        for junk in ["{\"five_hour\":".to_string(), " ".repeat(70 * 1024)] {
+            std::fs::write(&f, junk).unwrap();
+            let w = save_cache(&f, rec(now, Some((30.0, r5)), None, Some(&a)), now).unwrap();
+            assert_eq!(pct(&w, "five_hour"), Some(30.0));
+        }
+    }
+
+    #[test]
+    fn the_export_never_steps_backwards_within_one_identity() {
+        let (_d, paths) = home(ACC_A);
+        let now = Utc::now();
+        let a = ident("acc-aaaa", "org-aaaa", "claude_max");
+        let r7 = (now + chrono::Duration::days(3)).timestamp();
+        let out = path(&paths, "default");
+        let read = || -> Export { serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap() };
+        let seven = |e: &Export| e.seven_day.as_ref().map(|w| w.used_percentage);
+        // Two writers' exports land out of order (their cache merges raced):
+        // the export merges on its own too.
+        write_for_session(
+            &paths,
+            "default",
+            &a,
+            &rec(now, None, Some((60.0, r7)), None),
+            now,
+        )
+        .unwrap();
+        let earlier = now - chrono::Duration::minutes(2);
+        let rec_late = rec(earlier, None, Some((55.0, r7)), None);
+        write_for_session(&paths, "default", &a, &rec_late, now).unwrap();
+        let e = read();
+        assert_eq!(seven(&e), Some(60.0));
+        assert_eq!(e.measured_at, iso(now), "measured_at only moves forward");
+        assert_eq!(e.written_at, iso(now));
+        // A newer window replaces it.
+        let next = r7 + 7 * 86400;
+        write_for_session(
+            &paths,
+            "default",
+            &a,
+            &rec(now, None, Some((1.0, next)), None),
+            now,
+        )
+        .unwrap();
+        assert_eq!(seven(&read()), Some(1.0));
+        // Another account, organization or plan: its own numbers, as they are.
+        for other in [
+            ident("acc-bbbb", "org-aaaa", "claude_max"),
+            ident("acc-aaaa", "org-bbbb", "claude_max"),
+            ident("acc-aaaa", "org-aaaa", "claude_pro"),
+        ] {
+            write_for_session(
+                &paths,
+                "default",
+                &a,
+                &rec(now, None, Some((50.0, next)), None),
+                now,
+            )
+            .unwrap();
+            let r = rec(earlier, None, Some((2.0, next)), None);
+            write_for_session(&paths, "default", &other, &r, now).unwrap();
+            let e = read();
+            assert_eq!(seven(&e), Some(2.0), "{other:?}");
+            assert_eq!(e.measured_at, iso(earlier));
+            assert_eq!(
+                (e.account_uuid, e.org_uuid, e.org_type),
+                (other.account_uuid, other.org_uuid, other.org_type)
+            );
+        }
+        // An export that names no account is never merged either.
+        let none = Identity::default();
+        write_for_session(
+            &paths,
+            "default",
+            &none,
+            &rec(now, None, Some((50.0, next)), None),
+            now,
+        )
+        .unwrap();
+        write_for_session(
+            &paths,
+            "default",
+            &none,
+            &rec(now, None, Some((2.0, next)), None),
+            now,
+        )
+        .unwrap();
+        assert_eq!(seven(&read()), Some(2.0));
+    }
+
+    #[test]
+    fn resets_a_moment_apart_are_the_same_window() {
+        // The usage API's `15:59:59.9` is cut to `15:59:59` in the cache;
+        // Claude Code's status line says `16:00:00`. One window.
+        let now = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r5 = (now + chrono::Duration::hours(6)).timestamp();
+        let stored = rec(now, Some((60.0, r5)), None, Some(&a));
+        for delta in [-1, 1, -299, 299] {
+            let incoming = rec(now, Some((50.0, r5 + delta)), None, Some(&a));
+            let m = merge_record(Some(&stored), incoming, now);
+            assert_eq!(pct(&m, "five_hour"), Some(60.0), "{delta}");
+            assert_eq!(m["five_hour"]["resets_at"], r5 + delta, "{delta}");
+        }
+        // Further apart: a later window replaces it, an earlier is ignored.
+        let incoming = rec(now, Some((50.0, r5 + 300)), None, Some(&a));
+        assert_eq!(
+            pct(&merge_record(Some(&stored), incoming, now), "five_hour"),
+            Some(50.0)
+        );
+        let incoming = rec(now, Some((70.0, r5 - 300)), None, Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(
+            (pct(&m, "five_hour"), m["five_hour"]["resets_at"].as_i64()),
+            (Some(60.0), Some(r5))
+        );
+    }
+
+    #[test]
+    fn numbers_that_should_not_be_there_give_way_within_the_max_age() {
+        // A session still signed in to account X after an in-session
+        // `/login` to A writes X's numbers stamped as A's: a later window
+        // (which would make A's own writes "an older window") and a higher
+        // number in A's very window. A's own writes, one a minute, take
+        // over within MERGE_MAX_AGE once that session stops, in the cache
+        // and in the export alike.
+        let (_d, paths) = home(ACC_A);
+        let a = ident("acc-aaaa", "org-aaaa", "claude_max");
+        // Whole seconds, as the files keep times.
+        let t0 =
+            DateTime::from_timestamp((Utc::now() - chrono::Duration::minutes(30)).timestamp(), 0)
+                .unwrap();
+        let (a5, a7) = (
+            (t0 + chrono::Duration::hours(4)).timestamp(),
+            (t0 + chrono::Duration::days(2)).timestamp(),
+        );
+        let x7 = (t0 + chrono::Duration::days(5)).timestamp();
+        let cache = paths
+            .profile_state_dir("default")
+            .join(crate::commands::statusline::USAGE_FILE);
+        let wrong = rec(t0, Some((95.0, a5)), Some((80.0, x7)), Some(&a));
+        let w = save_cache(&cache, wrong, t0).unwrap();
+        write_for_session(&paths, "default", &a, &w, t0).unwrap();
+        let mut last = (None, None, None, None);
+        for minute in 1..=12 {
+            let now = t0 + chrono::Duration::minutes(minute);
+            let right = rec(now, Some((10.0, a5)), Some((20.0, a7)), Some(&a));
+            let w = save_cache(&cache, right, now).unwrap();
+            write_for_session(&paths, "default", &a, &w, now).unwrap();
+            let e: Export =
+                serde_json::from_slice(&std::fs::read(path(&paths, "default")).unwrap()).unwrap();
+            last = (
+                pct(&w, "five_hour"),
+                pct(&w, "seven_day"),
+                e.five_hour.map(|w| w.used_percentage),
+                e.seven_day.map(|w| w.used_percentage),
+            );
+            if minute <= 10 {
+                // Kept meanwhile, and the file's time doesn't move forward
+                // while it carries them.
+                assert_eq!(
+                    last,
+                    (Some(95.0), Some(80.0), Some(95.0), Some(80.0)),
+                    "{minute}"
+                );
+                assert_eq!(w["updated_at"], iso(t0), "{minute}");
+                assert_eq!(e.measured_at, iso(t0), "{minute}");
+            }
+        }
+        assert_eq!(last, (Some(10.0), Some(20.0), Some(10.0), Some(20.0)));
+    }
+
+    #[test]
+    fn a_merged_time_is_never_later_than_now() {
+        let now = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r5 = (now + chrono::Duration::hours(2)).timestamp();
+        // A stored time in the future (another machine's clock ahead) is
+        // neither kept nor a reason for its numbers to win.
+        let ahead = now + chrono::Duration::hours(1);
+        let stored = rec(ahead, Some((90.0, r5)), None, Some(&a));
+        let incoming = rec(now, Some((10.0, r5)), None, Some(&a));
+        let m = merge_record(Some(&stored), incoming, now);
+        assert_eq!(pct(&m, "five_hour"), Some(10.0));
+        assert_eq!(m["updated_at"], iso(now));
+    }
+
+    #[test]
+    fn a_remote_point_never_merges_into_the_export() {
+        // Its organization type is not known: whichever side it is on, the
+        // incoming export replaces the stored one.
+        let now = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r7 = (now + chrono::Duration::days(2)).timestamp();
+        let export = |p: f64, source: Source| {
+            build("w", &a, &rec(now, None, Some((p, r7)), None), source, now).unwrap()
+        };
+        let seven = |e: Export| e.seven_day.map(|w| w.used_percentage);
+        let m = merge_export(
+            Some(&export(60.0, Source::Remote)),
+            export(50.0, Source::Statusline),
+            now,
+        );
+        assert_eq!(seven(m), Some(50.0));
+        let m = merge_export(
+            Some(&export(60.0, Source::Statusline)),
+            export(50.0, Source::Remote),
+            now,
+        );
+        assert_eq!(seven(m), Some(50.0));
+        let m = merge_export(
+            Some(&export(60.0, Source::Live)),
+            export(50.0, Source::Statusline),
+            now,
+        );
+        assert_eq!(seven(m), Some(60.0));
+    }
+
+    #[test]
+    fn stored_numbers_older_than_the_max_age_by_the_clock_never_win() {
+        // The incoming time may itself be held back (a cache carrying older
+        // numbers): the stored file is judged against `now` too.
+        let t0 = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r7 = (t0 + chrono::Duration::days(2)).timestamp();
+        let export = |p: f64, measured: DateTime<Utc>, now: DateTime<Utc>| {
+            build(
+                "w",
+                &a,
+                &rec(measured, None, Some((p, r7)), None),
+                Source::Statusline,
+                now,
+            )
+            .unwrap()
+        };
+        let seven = |e: Export| e.seven_day.map(|w| w.used_percentage);
+        let stored = export(80.0, t0, t0);
+        let held = t0 + chrono::Duration::minutes(9);
+        let now = t0 + chrono::Duration::minutes(9);
+        assert_eq!(
+            seven(merge_export(Some(&stored), export(20.0, held, now), now)),
+            Some(80.0)
+        );
+        let now = t0 + chrono::Duration::minutes(15);
+        let m = merge_export(Some(&stored), export(20.0, held, now), now);
+        assert_eq!(m.measured_at, iso(held));
+        assert_eq!(seven(m), Some(20.0));
+        // The same for the cache.
+        let stored = rec(t0, None, Some((80.0, r7)), Some(&a));
+        let incoming = rec(held, None, Some((20.0, r7)), Some(&a));
+        assert_eq!(
+            pct(&merge_record(Some(&stored), incoming, now), "seven_day"),
+            Some(20.0)
+        );
+    }
+
+    #[test]
+    fn a_point_saved_from_elsewhere_replaces_the_export() {
+        // `mcc usage --remote` saves another profile's (or machine's) point
+        // of the same account: it is exported as it is, never merged, as its
+        // organization type is not known (and the cache was replaced too).
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let now = Utc::now();
+        let a = ident("acc-aaaa", "org-aaaa", "claude_max");
+        let r7 = (now + chrono::Duration::days(2)).timestamp();
+        let out = path(&paths, "default");
+        let seven = || {
+            let e: Export = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+            e.seven_day.map(|w| w.used_percentage)
+        };
+        write_for_session(
+            &paths,
+            "default",
+            &a,
+            &rec(now, None, Some((60.0, r7)), None),
+            now,
+        )
+        .unwrap();
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        let mut point = rec(now, None, Some((50.0, r7)), None);
+        MeasuredBy::of(&a).unwrap().stamp(&mut point);
+        let g = Guard::Borrowed(&lookup);
+        write(&paths, &cfg, "default", &point, Source::Statusline, now, g).unwrap();
+        assert_eq!(seven(), Some(50.0));
+        // The profile's own numbers still merge.
+        let g = Guard::Own(&lookup);
+        let own = rec(now, None, Some((40.0, r7)), None);
+        write(&paths, &cfg, "default", &own, Source::Live, now, g).unwrap();
+        assert_eq!(seven(), Some(50.0));
+    }
+
+    #[test]
+    fn a_fifo_is_not_read_for_a_merge() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("usage.json");
+        let c = std::ffi::CString::new(f.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid C path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_small(&f), None, "returns at once, without blocking");
     }
 
     #[test]
