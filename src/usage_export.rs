@@ -1138,15 +1138,17 @@ fn note_account(paths: &Paths, alias: &str, identity: &Identity, now: DateTime<U
             })
             .filter(|i| uuids(i).is_some())
             .or_else(|| {
+                // Only a record this machine measured for this profile: it
+                // has the local-only organization type, which a point the
+                // `--remote` merge saved (maybe another account's) lacks.
                 let cache = read_small(&dir.join(crate::commands::statusline::USAGE_FILE))
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())?;
-                let m = MeasuredBy::of_record(&cache)?;
+                let (account, org, org_type) = record_account(&cache)?;
                 Some(Identity {
-                    account_uuid: Some(m.account_uuid),
-                    org_uuid: m.org_uuid,
-                    org_type: None,
+                    account_uuid: Some(account.into()),
+                    org_uuid: Some(org.into()),
+                    org_type: Some(org_type.into()),
                 })
-                .filter(|i| uuids(i).is_some())
             }),
     };
     let save = |s: &Seen| {
@@ -1935,6 +1937,18 @@ mod tests {
         std::fs::write(&cache, record.to_string()).unwrap();
         session_identity(&paths, &cfg, "default", now).unwrap();
         assert!(marker(&paths).is_some());
+
+        // A point the `--remote` merge saved, naming another account but
+        // no organization type (it may have been matched by mistake): no
+        // switch.
+        let (_d, paths) = home(ACC_B);
+        let cache = paths.profile_state_dir("default").join("usage.json");
+        let mut record = reading(now, r5, r7);
+        MeasuredBy::of(&a).unwrap().stamp(&mut record);
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, record.to_string()).unwrap();
+        session_identity(&paths, &cfg, "default", now).unwrap();
+        assert_eq!(marker(&paths), None);
 
         // An older cache that names no account: no switch.
         let (_d, paths) = home(ACC_B);
