@@ -655,6 +655,52 @@ fn a_live_lookup_never_steps_the_numbers_backwards_either() {
 }
 
 #[test]
+fn the_status_line_and_a_live_lookup_a_fraction_of_a_second_apart_share_a_window() {
+    // The status line gives whole epoch seconds; the usage API gives a
+    // fraction of a second earlier, which the cache cuts to the second
+    // before. Still one window: the live lookup's lower number doesn't
+    // replace the status line's, nor is it taken for an older window.
+    let sb = usage_sandbox();
+    let mut state = json(sb.read(".claude.json").as_bytes());
+    state["oauthAccount"]["accountUuid"] = json!(ACCOUNT_UUID);
+    state["oauthAccount"]["organizationUuid"] = json!(ORG_UUID);
+    state["oauthAccount"]["organizationType"] = json!("claude_max");
+    sb.write(".claude.json", &state.to_string());
+    let now = chrono::Utc::now().timestamp();
+    let (r5, r7) = (now + 2 * 3600, now + 3 * 86400);
+    sb.mcc()
+        .arg("statusline")
+        .write_stdin(status_of((60.0, r5), (30.0, r7)))
+        .assert()
+        .success();
+    let api = |t: i64| {
+        (chrono::DateTime::from_timestamp(t, 0).unwrap() - chrono::Duration::milliseconds(100))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    let (five, week) = (api(r5), api(r7));
+    let stub = UsageStub::start(move |_| {
+        (
+            200,
+            format!(
+                r#"{{"five_hour":{{"utilization":55,"resets_at":"{five}"}},"seven_day":{{"utilization":35,"resets_at":"{week}"}}}}"#
+            ),
+        )
+    });
+    sb.mcc()
+        .env("MCC_USAGE_URL", &stub.url)
+        .args(["usage", "--all"])
+        .assert()
+        .success();
+    let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(cache["five_hour"]["used_percentage"], 60.0, "{cache}");
+    assert_eq!(cache["seven_day"]["used_percentage"], 35.0, "{cache}");
+    let d = export(&sb, "default");
+    assert_eq!(d["five_hour"]["used_percentage"], 60.0);
+    assert_eq!(d["seven_day"]["used_percentage"], 35.0);
+    assert_eq!(d["account_uuid"], ACCOUNT_UUID);
+}
+
+#[test]
 fn a_session_whose_login_is_its_own_is_never_merged_into_the_export() {
     // `CLAUDE_CONFIG_DIR` set to ~/.claude: maybe another account. Its
     // numbers replace the default's cache (they name no account) and are

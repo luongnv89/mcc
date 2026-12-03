@@ -1248,8 +1248,9 @@ pub fn save_point(
     if let Some(m) = &u.measured_by {
         m.stamp(&mut record);
     }
-    // Merged with the cache (#153); a point from elsewhere names no
-    // organization type, so it replaces the cache's windows, as before.
+    // Through the cache merge (#153), but a point from elsewhere names no
+    // organization type, so it replaces the cache's windows, as before; its
+    // export (`remote`) replaces the export's too.
     match crate::usage_export::save_cache(&path, record, Utc::now()) {
         Ok(record) => {
             crate::log::write(
