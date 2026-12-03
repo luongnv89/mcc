@@ -454,7 +454,10 @@ pub fn write(
     if borrowed && !MeasuredBy::of_record(record).is_some_and(|m| m.is_exactly(&identity)) {
         return Ok(());
     }
-    write_as(paths, alias, &identity, record, source, now)
+    // Numbers measured elsewhere replace the export, never merge (#153):
+    // their organization type is not known, and their cache write replaced
+    // the cache's numbers too.
+    write_as(paths, alias, &identity, record, source, now, !borrowed)
 }
 
 /// What [`write`] checks before it writes.
@@ -491,7 +494,15 @@ pub fn write_for_session(
     record: &Value,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    write_as(paths, alias, identity, record, Source::Statusline, now)
+    write_as(
+        paths,
+        alias,
+        identity,
+        record,
+        Source::Statusline,
+        now,
+        true,
+    )
 }
 
 fn write_as(
@@ -501,10 +512,14 @@ fn write_as(
     record: &Value,
     source: Source,
     now: DateTime<Utc>,
+    merge: bool,
 ) -> Result<()> {
     let Some(export) = build(alias, identity, record, source, now) else {
         return Ok(());
     };
+    if !merge {
+        return save(paths, &export);
+    }
     let stored =
         read_small(&path(paths, alias)).and_then(|b| serde_json::from_slice::<Export>(&b).ok());
     save(paths, &merge_export(stored.as_ref(), export, now))
@@ -531,7 +546,7 @@ fn write_as(
 //
 // Stored numbers win over incoming ones only while the stored file's time
 // (`updated_at`, `measured_at`) is at most [`MERGE_MAX_AGE`] older than the
-// incoming numbers' (and not later than `now`). While a file carries
+// incoming numbers' and than `now` (and not later than `now`). While a file carries
 // stored numbers its time stays as it was: so numbers that should not be
 // there (a session still signed in to the old account after a `/login`,
 // whose numbers are stamped with the new one) give way within that time
@@ -542,10 +557,11 @@ fn write_as(
 // organization and organization type (a plan change starts over), all
 // known. Otherwise, or when the stored file can't be read, the incoming
 // numbers replace it, as before #153: a merge never puts one account's
-// numbers under another's name. The `--remote` merge's points (another
-// machine's numbers, whose organization type is not known) never merge,
-// in the cache (they name no `org_type`) or in the export (`source`
-// `remote` on either side): they replace what is there, as before.
+// numbers under another's name. The points the `--remote` merge saves
+// (another machine's or another profile's numbers, whose organization
+// type is not known) never merge, in the cache (they name no `org_type`)
+// or in the export ([`Guard::Borrowed`], and `source` `remote` on either
+// side): they replace what is there, as before.
 //
 // No lock: a read, a merge and the same atomic write as before. Two writers
 // racing may still lose one's merge (the last rename wins), never more.
@@ -647,13 +663,15 @@ fn keep(stored: Option<Point>, incoming: Option<Point>, now: DateTime<Utc>) -> K
 }
 
 /// Whether stored numbers measured at `stored` may still win over
-/// incoming ones measured at `incoming` ([`MERGE_MAX_AGE`]).
+/// incoming ones measured at `incoming`: at most [`MERGE_MAX_AGE`] older
+/// than both them and `now` (so a file whose incoming time was itself held
+/// back can't keep them longer), and not later than `now`.
 fn fresh(
     stored: Option<DateTime<Utc>>,
     incoming: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> bool {
-    matches!((stored, incoming), (Some(s), Some(i)) if s <= now && i - s <= MERGE_MAX_AGE)
+    matches!((stored, incoming), (Some(s), Some(i)) if s <= now && now - s <= MERGE_MAX_AGE && i - s <= MERGE_MAX_AGE)
 }
 
 /// The merged file's time: the stored one while stored numbers are kept,
@@ -2047,7 +2065,10 @@ mod tests {
         // and in the export alike.
         let (_d, paths) = home(ACC_A);
         let a = ident("acc-aaaa", "org-aaaa", "claude_max");
-        let t0 = Utc::now() - chrono::Duration::minutes(30);
+        // Whole seconds, as the files keep times.
+        let t0 =
+            DateTime::from_timestamp((Utc::now() - chrono::Duration::minutes(30)).timestamp(), 0)
+                .unwrap();
         let (a5, a7) = (
             (t0 + chrono::Duration::hours(4)).timestamp(),
             (t0 + chrono::Duration::days(2)).timestamp(),
@@ -2132,6 +2153,80 @@ mod tests {
             now,
         );
         assert_eq!(seven(m), Some(60.0));
+    }
+
+    #[test]
+    fn stored_numbers_older_than_the_max_age_by_the_clock_never_win() {
+        // The incoming time may itself be held back (a cache carrying older
+        // numbers): the stored file is judged against `now` too.
+        let t0 = at("2026-12-03T10:00:00Z");
+        let a = ident("acc-a", "org-a", "claude_max");
+        let r7 = (t0 + chrono::Duration::days(2)).timestamp();
+        let export = |p: f64, measured: DateTime<Utc>, now: DateTime<Utc>| {
+            build(
+                "w",
+                &a,
+                &rec(measured, None, Some((p, r7)), None),
+                Source::Statusline,
+                now,
+            )
+            .unwrap()
+        };
+        let seven = |e: Export| e.seven_day.map(|w| w.used_percentage);
+        let stored = export(80.0, t0, t0);
+        let held = t0 + chrono::Duration::minutes(9);
+        let now = t0 + chrono::Duration::minutes(9);
+        assert_eq!(
+            seven(merge_export(Some(&stored), export(20.0, held, now), now)),
+            Some(80.0)
+        );
+        let now = t0 + chrono::Duration::minutes(15);
+        let m = merge_export(Some(&stored), export(20.0, held, now), now);
+        assert_eq!(m.measured_at, iso(held));
+        assert_eq!(seven(m), Some(20.0));
+        // The same for the cache.
+        let stored = rec(t0, None, Some((80.0, r7)), Some(&a));
+        let incoming = rec(held, None, Some((20.0, r7)), Some(&a));
+        assert_eq!(
+            pct(&merge_record(Some(&stored), incoming, now), "seven_day"),
+            Some(20.0)
+        );
+    }
+
+    #[test]
+    fn a_point_saved_from_elsewhere_replaces_the_export() {
+        // `mcc usage --remote` saves another profile's (or machine's) point
+        // of the same account: it is exported as it is, never merged, as its
+        // organization type is not known (and the cache was replaced too).
+        let (_d, paths) = home(ACC_A);
+        let cfg = Config::default();
+        let now = Utc::now();
+        let a = ident("acc-aaaa", "org-aaaa", "claude_max");
+        let r7 = (now + chrono::Duration::days(2)).timestamp();
+        let out = path(&paths, "default");
+        let seven = || {
+            let e: Export = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+            e.seven_day.map(|w| w.used_percentage)
+        };
+        write_for_session(
+            &paths,
+            "default",
+            &a,
+            &rec(now, None, Some((60.0, r7)), None),
+            now,
+        )
+        .unwrap();
+        let lookup = Lookup::start(&paths, &cfg, ["default"]);
+        let mut point = rec(now, None, Some((50.0, r7)), None);
+        MeasuredBy::of(&a).unwrap().stamp(&mut point);
+        let g = Guard::Borrowed(&lookup);
+        write(&paths, &cfg, "default", &point, Source::Statusline, now, g).unwrap();
+        assert_eq!(seven(), Some(50.0));
+        // The profile's own numbers still merge.
+        let g = Guard::Own(&lookup);
+        let own = rec(now, None, Some((40.0, r7)), None);
+        write(&paths, &cfg, "default", &own, Source::Live, now, g).unwrap();
+        assert_eq!(seven(), Some(50.0));
     }
 
     #[test]

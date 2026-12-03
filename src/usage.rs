@@ -1250,7 +1250,7 @@ pub fn save_point(
     }
     // Through the cache merge (#153), but a point from elsewhere names no
     // organization type, so it replaces the cache's windows, as before; its
-    // export (`remote`) replaces the export's too.
+    // export (`Guard::Borrowed`) replaces the export's too.
     match crate::usage_export::save_cache(&path, record, Utc::now()) {
         Ok(record) => {
             crate::log::write(
