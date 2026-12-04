@@ -209,6 +209,7 @@ ok "completions bash" completions bash
 ok "completions fish" completions fish
 
 echo "--- teardown and error paths"
+refuses "key rotate refuses a subscription profile" "not an API key" key rotate lab --api-key-stdin
 ok "delete lab --yes" delete lab --yes
 ok "delete job --yes" delete job --yes
 refuses "an unknown command fails" "unrecognized subcommand" totally-invalid-command

@@ -1,6 +1,6 @@
 //! API-key profiles (#132): `mcc add --api-key-…`, what they never leak,
-//! how they start, the commands that refuse them, their spend estimate, and
-//! how sync, rename and delete treat them.
+//! how they start, the commands that refuse them, their spend estimate, how
+//! sync, rename and delete treat them, and `mcc key rotate` (#164).
 
 mod common;
 
@@ -343,8 +343,33 @@ fn login_and_default_refuse_api_key_profiles_without_running_claude() {
             .code(2)
             .stderr(predicate::str::contains(
                 "`api` uses an API key: it has no Claude login to renew",
-            ));
+            ))
+            // #164: a key mcc stores is rotated in place.
+            .stderr(predicate::str::contains(
+                "run `mcc key rotate api --api-key-stdin < key.txt`",
+            ))
+            .stderr(predicate::str::contains("mcc delete").not());
     }
+    // A helper of the user's: the key changes where the helper reads it.
+    sb.mcc()
+        .args([
+            "add",
+            "own",
+            "--fresh",
+            "--api-key-helper",
+            "op read x",
+            "-y",
+        ])
+        .assert()
+        .success();
+    sb.mcc()
+        .args(["login", "own"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "change it where that helper or setting reads it",
+        ))
+        .stderr(predicate::str::contains("mcc key rotate").not());
     sb.mcc()
         .args(["default", "api", "-y"])
         .assert()
@@ -366,6 +391,9 @@ fn login_and_default_refuse_api_key_profiles_without_running_claude() {
         .code(2)
         .stderr(predicate::str::contains(
             "`default` uses an API key: it has no Claude login to renew",
+        ))
+        .stderr(predicate::str::contains(
+            "change it where that helper or setting reads it",
         ));
     sb.mcc()
         .args(["default", "work", "-y"])
@@ -725,6 +753,313 @@ fn delete_and_rename_keep_track_of_the_managed_key() {
         .success()
         .stderr(predicate::str::contains("your own command — left alone"));
     assert_eq!(sb.read("my-key"), KEY);
+}
+
+/// `mcc key rotate ALIAS --api-key-stdin` with `key` piped in.
+fn rotate(sb: &Sandbox, alias: &str, key: &str) -> assert_cmd::assert::Assert {
+    sb.mcc()
+        .args(["key", "rotate", alias, "--api-key-stdin"])
+        .write_stdin(format!("{key}\n"))
+        .assert()
+}
+
+/// The bytes of everything a rotation must leave alone for profile `dir`
+/// (its directory name under ~/.mcc/profiles) and `alias`: config.toml,
+/// the profile's settings.json and overlay, and its spend ledgers.
+fn untouched_by_rotation(sb: &Sandbox, dir: &str, alias: &str) -> Vec<(String, Vec<u8>)> {
+    let mut files = vec![
+        ".mcc/config.toml".to_string(),
+        format!(".mcc/profiles/{dir}/settings.json"),
+        format!(".mcc/profiles/{dir}/settings.mcc.json"),
+    ];
+    let cost = format!(".mcc/state/{alias}/cost");
+    if sb.exists(&cost) {
+        let mut ledgers: Vec<String> = std::fs::read_dir(sb.path(&cost))
+            .unwrap()
+            .map(|e| format!("{cost}/{}", e.unwrap().file_name().to_string_lossy()))
+            .collect();
+        ledgers.sort();
+        files.extend(ledgers);
+    }
+    files
+        .into_iter()
+        .filter(|f| sb.exists(f))
+        .map(|f| {
+            let bytes = std::fs::read(sb.path(&f)).unwrap();
+            (f, bytes)
+        })
+        .collect()
+}
+
+/// Every file under ~/.mcc/keys, with its bytes.
+fn keys(sb: &Sandbox) -> Vec<(String, Vec<u8>)> {
+    if !sb.exists(".mcc/keys") {
+        return Vec::new();
+    }
+    let mut files: Vec<_> = std::fs::read_dir(sb.path(".mcc/keys"))
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// #164 AC1-AC4, T1, T3: a rotation writes the new key over the same 0600
+/// file, which the unchanged apiKeyHelper now hands Claude Code; the
+/// alias, config.toml (budget included), settings.json, its overlay and the
+/// spend recorded stay byte for byte, no backup is left, and neither key
+/// is shown or logged. The output says when running sessions switch.
+#[test]
+fn rotating_a_managed_key_replaces_only_the_key() {
+    let sb = sandbox();
+    add_managed(&sb, "api", "--fresh", KEY, &["--budget", "50"]).success();
+    for total in ["0", "1.5"] {
+        sb.mcc()
+            .env("CLAUDE_CONFIG_DIR", sb.path(".mcc/profiles/api"))
+            .arg("statusline")
+            .write_stdin(format!(
+                r#"{{"session_id":"s-1","cost":{{"total_cost_usd":{total}}}}}"#
+            ))
+            .assert()
+            .success();
+    }
+    let key = key_file(&sb);
+    let before = untouched_by_rotation(&sb, "api", "api");
+    assert!(
+        before.iter().any(|(f, _)| f.contains("/cost/")),
+        "a spend ledger to keep: {:?}",
+        before.iter().map(|(f, _)| f).collect::<Vec<_>>()
+    );
+
+    let out = rotate(&sb, "api", OTHER_KEY).success();
+    let out = out.get_output();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(stderr.contains("API key of `api` rotated"), "{stderr}");
+    assert!(
+        stderr.contains("a running session switches once Claude Code's apiKeyHelper cache expires (5 minutes by default) or when it restarts, so revoke the old key after that"),
+        "{stderr}"
+    );
+    assert_eq!(key_file(&sb), key, "the same file, nothing left beside it");
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), OTHER_KEY);
+    assert_eq!(mode(&key), 0o600);
+    assert_eq!(mode(&sb.path(".mcc/keys")), 0o700);
+    assert_eq!(untouched_by_rotation(&sb, "api", "api"), before);
+
+    // What Claude Code runs for a new session now prints the new key.
+    let helper = settings(&sb, ".mcc/profiles/api")["apiKeyHelper"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(helper, format!("cat '{}'", key.display()));
+    let got = std::process::Command::new("sh")
+        .args(["-c", &helper])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&got.stdout), OTHER_KEY);
+
+    for (what, text) in [
+        ("stdout", stdout.as_ref()),
+        ("stderr", stderr.as_ref()),
+        ("mcc.log", log(&sb).as_str()),
+    ] {
+        for k in [KEY, OTHER_KEY] {
+            assert!(!text.contains(k), "a key is in {what}: {text}");
+        }
+    }
+    assert!(log(&sb).contains("key rotate api: key file replaced"));
+    // The profile is listed as before, with its spend and budget.
+    let rows = json(stdout_of(sb.mcc().args(["usage", "--json"])).as_bytes());
+    let api = common::by_name(rows.as_array().unwrap(), "api");
+    assert_eq!(api["usage"]["est_cost_usd"], 1.5);
+    assert_eq!(api["usage"]["budget_usd"], 50.0);
+}
+
+/// #164 AC5, T2, B7: rotating the key of the default profile, a Claude
+/// login profile, a helper-mode profile or an unknown alias is refused
+/// with its own message before any key is read (an empty stdin or a
+/// prompt without a terminal would fail differently), and an invalid new
+/// key is refused too; each leaves the key file and config untouched.
+#[test]
+fn refused_rotations_change_nothing() {
+    let sb = sandbox();
+    with_profile(&sb, "work", "--clone");
+    add_managed(&sb, "api", "--fresh", KEY, &[]).success();
+    sb.mcc()
+        .args([
+            "add",
+            "own",
+            "--fresh",
+            "--api-key-helper",
+            "op read x",
+            "-y",
+        ])
+        .assert()
+        .success();
+    let (keys_before, own, work) = (
+        keys(&sb),
+        untouched_by_rotation(&sb, "own", "own"),
+        untouched_by_rotation(&sb, "work", "work"),
+    );
+    let api = untouched_by_rotation(&sb, "api", "api");
+    let default_settings = sb.read(".claude/settings.json");
+
+    let refusals = [
+        (
+            "default",
+            "the default profile (~/.claude) is never an API-key profile",
+        ),
+        (
+            "claude",
+            "the default profile (~/.claude) is never an API-key profile",
+        ),
+        (
+            "work",
+            "`work` signs in with a Claude login, not an API key: it has no key to rotate",
+        ),
+        (
+            "own",
+            "`own` gets its key from an apiKeyHelper mcc didn't write",
+        ),
+        ("ghost", "no profile named \"ghost\""),
+    ];
+    for (alias, message) in refusals {
+        for (flag, stdin) in [
+            ("--api-key-stdin", String::new()),
+            ("--api-key-stdin", format!("{OTHER_KEY}\n")),
+            ("--api-key-prompt", String::new()),
+        ] {
+            let out = sb
+                .mcc()
+                .args(["key", "rotate", alias, flag])
+                .write_stdin(stdin)
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains(message));
+            let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+            assert!(!stderr.contains(OTHER_KEY), "{alias}: {stderr}");
+        }
+    }
+    // An invalid new key, or none: the old one stays.
+    for (stdin, message) in [
+        ("\n", "the API key is empty"),
+        (
+            "sk-ant-a b\n",
+            "the API key contains spaces or control characters",
+        ),
+    ] {
+        sb.mcc()
+            .args(["key", "rotate", "api", "--api-key-stdin"])
+            .write_stdin(stdin)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(message))
+            .stderr(predicate::str::contains(
+                "mcc key rotate api --api-key-stdin < key.txt",
+            ));
+    }
+    sb.mcc()
+        .args(["key", "rotate", "api", "--api-key-prompt"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "--api-key-prompt needs a terminal to ask for the key",
+        ));
+    // One way to give the key, and one is needed.
+    for args in [
+        &["key", "rotate", "api"][..],
+        &[
+            "key",
+            "rotate",
+            "api",
+            "--api-key-stdin",
+            "--api-key-prompt",
+        ][..],
+    ] {
+        sb.mcc()
+            .args(args)
+            .write_stdin(format!("{OTHER_KEY}\n"))
+            .assert()
+            .code(2);
+    }
+
+    assert_eq!(keys(&sb), keys_before);
+    assert_eq!(untouched_by_rotation(&sb, "api", "api"), api);
+    assert_eq!(untouched_by_rotation(&sb, "own", "own"), own);
+    assert_eq!(untouched_by_rotation(&sb, "work", "work"), work);
+    assert_eq!(sb.read(".claude/settings.json"), default_settings);
+    assert!(!log(&sb).contains(OTHER_KEY), "{}", log(&sb));
+}
+
+/// #164 B1, T3: a key given as the alias is refused before anything looks
+/// it up, prints or logs it, and the piped key is never read.
+#[test]
+fn a_key_given_as_the_alias_of_a_rotation_is_never_echoed() {
+    let sb = sandbox();
+    add_managed(&sb, "api", "--fresh", KEY, &[]).success();
+    let before = keys(&sb);
+    for flag in ["--api-key-stdin", "--api-key-prompt"] {
+        let out = sb
+            .mcc()
+            .args(["key", "rotate", KEY, flag])
+            .write_stdin(format!("{OTHER_KEY}\n"))
+            .assert()
+            .code(2);
+        let out = out.get_output();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(
+                "that looks like an API key; pass keys with --api-key-stdin or --api-key-prompt"
+            ),
+            "{stderr}"
+        );
+        for (what, text) in [
+            ("stdout", String::from_utf8_lossy(&out.stdout).into_owned()),
+            ("stderr", stderr.into_owned()),
+            ("mcc.log", log(&sb)),
+        ] {
+            for k in [KEY, OTHER_KEY] {
+                assert!(!text.contains(k), "a key is in {what}: {text}");
+            }
+        }
+    }
+    assert_eq!(keys(&sb), before);
+}
+
+/// #164 B3: the key file follows the profile's directory, so after a
+/// rename the rotation replaces the file under the original directory's
+/// name and creates none for the new alias.
+#[test]
+fn rotation_follows_the_profile_directory_after_a_rename() {
+    let sb = sandbox();
+    add_managed(&sb, "api", "--fresh", KEY, &[]).success();
+    let key = key_file(&sb);
+    sb.mcc().args(["rename", "api", "job"]).assert().success();
+    rotate(&sb, "api", OTHER_KEY)
+        .code(2)
+        .stderr(predicate::str::contains("no profile named \"api\""));
+    rotate(&sb, "job", OTHER_KEY).success();
+    assert_eq!(key_file(&sb), key, "no file for the new alias");
+    assert!(
+        key.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("api-"),
+        "{key:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), OTHER_KEY);
+    assert_eq!(
+        settings(&sb, ".mcc/profiles/api")["apiKeyHelper"],
+        format!("cat '{}'", key.display())
+    );
 }
 
 /// Delete with no helper to confirm the key file: when settings.json is
