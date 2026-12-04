@@ -11,6 +11,7 @@ pub mod env;
 pub mod exec;
 pub mod here;
 pub mod init;
+pub mod key;
 pub mod launch_sync;
 pub mod link;
 pub mod list;

@@ -33,8 +33,9 @@ pub struct Paths {
     pub providers_dir: PathBuf,
     /// The API keys mcc stores for API-key profiles (`mcc add
     /// --api-key-stdin` / `--api-key-prompt`, #132): one 0600 file per
-    /// profile directory, in a 0700 directory. mcc writes each once and
-    /// never reads it again; Claude Code reads it through `apiKeyHelper`.
+    /// profile directory, in a 0700 directory. mcc writes each when the
+    /// profile is added or its key rotated (`mcc key rotate`, #164), and
+    /// never reads it; Claude Code reads it through `apiKeyHelper`.
     pub keys_dir: PathBuf,
     /// The usage export (#152): `share/usage/<alias>.json`, schema
     /// `mcc-usage/1`, which other local apps read. Not `shared_dir`.
