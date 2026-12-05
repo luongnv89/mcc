@@ -52,7 +52,25 @@
           <h2>Unreleased</h2>
           <span class="pill pill-muted">main</span>
         </div>
-        <p style="margin:0">Nothing yet beyond 0.15.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+        <p style="margin:0">Nothing yet beyond 0.16.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+      </article>
+
+      <article class="release" id="v0.16.0">
+        <div class="release-head">
+          <h2>0.16.0</h2>
+          <span class="pill pill-muted">2026-12-05</span>
+        </div>
+        <p>You can now change the API key of an API-key profile in place, without deleting the profile and adding it again: its alias, settings, budget and the spend recorded so far all stay. <a href="https://github.com/luongnv89/mcc/releases/tag/v0.16.0">Release v0.16.0</a>.</p>
+
+        <h3>Added</h3>
+        <ul>
+          <li><code>mcc key rotate ALIAS --api-key-stdin</code> (or <code>--api-key-prompt</code>) replaces the key of an API-key profile whose key mcc stores. The new key goes in by pipe or hidden prompt, never as an argument, and is never printed or logged. The alias, settings, budget and the spend recorded so far stay as they were. New sessions use the new key at once; a session already running switches within about 5 minutes or when it restarts, so revoke the old key after that. The default profile, Claude-login profiles and profiles whose key comes from your own helper command are refused, and nothing changes. See <a href="docs.html#cmd-key">mcc key rotate</a>.</li>
+        </ul>
+
+        <h3>Changed</h3>
+        <ul>
+          <li><code>mcc login</code> on an API-key profile now tells you to run <code>mcc key rotate</code>, instead of deleting the profile and adding it again, which lost its recorded spend.</li>
+        </ul>
       </article>
 
       <article class="release" id="v0.15.0">

@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-05
+
+mcc can now replace the API key of an API-key profile in place: `mcc key rotate ALIAS --api-key-stdin` (or `--api-key-prompt`) swaps the key mcc stores for that profile without deleting and adding it again, so its alias, settings, budget and the spend recorded so far stay as they were. The new key is read as `mcc add` reads one, never as an argument, and is never printed or logged. New sessions use it at once; running sessions switch once Claude Code's `apiKeyHelper` cache expires (5 minutes by default) or when they restart. `mcc login` on such a profile now points to `mcc key rotate`.
+
 ### Added
 
 - `mcc key rotate ALIAS --api-key-stdin` (or `--api-key-prompt`) replaces the key of an API-key profile added with `--api-key-stdin` or `--api-key-prompt`, without deleting and adding it again. The new key is read as `mcc add` reads one, never as an argument (a key-shaped alias is refused before anything prints or logs it), and written over the profile's `0600` file in `~/.mcc/keys` in one step: the old file is hard-linked to a backup first, so the file is never missing and a failure keeps the old key, and the backup goes once the new key is in place. The alias, `config.toml` (with the budget), `settings.json` and its `apiKeyHelper`, the settings overlay and the spend recorded so far stay byte for byte, and the key is never printed or logged. New sessions use the new key; the output says that a running session switches once Claude Code's `apiKeyHelper` cache expires (5 minutes by default) or when it restarts, so the old key should be revoked after that. The default profile, Claude-login profiles and helper-mode profiles (`--api-key-helper`, or a helper edited by hand) are refused with exit 2 before any key is read. `mcc login` on a managed API-key profile now points to `mcc key rotate` instead of deleting and adding the profile again. `mcc add` now also backs up a key file it replaces (kept by `mcc delete --keep-auth`) with a hard link instead of moving it aside. ([#164](https://github.com/luongnv89/mcc/issues/164))
@@ -282,7 +286,8 @@ The first version of mcc.
 - Access tokens are kept in memory only, sent only to the usage endpoint for their own profile, and never printed, logged or written to disk. Expired tokens are never sent. ([#15](https://github.com/luongnv89/mcc/pull/15))
 - GitHub private vulnerability reporting is enabled, and `contact@luongnv.com` is listed as the security contact. ([#21](https://github.com/luongnv89/mcc/pull/21))
 
-[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/luongnv89/mcc/releases/tag/v0.16.0
 [0.15.0]: https://github.com/luongnv89/mcc/releases/tag/v0.15.0
 [0.14.0]: https://github.com/luongnv89/mcc/releases/tag/v0.14.0
 [0.13.0]: https://github.com/luongnv89/mcc/releases/tag/v0.13.0

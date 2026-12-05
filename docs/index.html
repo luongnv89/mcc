@@ -23,7 +23,7 @@
     "description": "Manage multiple Claude Code profiles (accounts) from one CLI.",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux",
-    "softwareVersion": "0.15.0",
+    "softwareVersion": "0.16.0",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "codeRepository": "https://github.com/luongnv89/mcc",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -56,7 +56,7 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div>
-        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.15.0"><span class="pill-tag">v0.15.0</span> What's new: your usage, readable by other apps<span aria-hidden="true">→</span></a></p>
+        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.16.0"><span class="pill-tag">v0.16.0</span> What's new: change an API key in place<span aria-hidden="true">→</span></a></p>
         <span class="eyebrow">Open-source CLI · macOS &amp; Linux</span>
         <h1>Run every Claude Code account <span class="hl">side by side.</span></h1>
         <p class="lede">Claude Code keeps one login in <code>~/.claude</code>. mcc gives each account its own command and a copy of your setup: <code>work</code> for one, <code>claude</code> for the other.</p>
@@ -268,12 +268,13 @@ Login successful.
           <div class="sim-cap">
             <div>
               <h3>Profiles that run on an API key</h3>
-              <p>Paying with an Anthropic API key instead of a subscription? The key goes in by pipe or hidden prompt, never as an argument, and the profile needs no sign-in.</p>
+              <p>Paying with an Anthropic API key instead of a subscription? The key goes in by pipe or hidden prompt, never as an argument, and the profile needs no sign-in. <code>mcc key rotate</code> replaces the key later, keeping the profile's budget and spend.</p>
             </div>
             <ul class="sim-facts">
               <li>Key kept in a <code>0600</code> file</li>
               <li>Spend against a budget you set</li>
               <li><a href="docs.html#cmd-add">API-key profiles</a></li>
+              <li><a href="docs.html#cmd-key">mcc key rotate</a></li>
             </ul>
           </div>
           <figure class="term" aria-label="Terminal: adding a profile that uses an API key, then listing profiles">
