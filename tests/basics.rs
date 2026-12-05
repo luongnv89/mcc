@@ -45,6 +45,7 @@ fn every_subcommand_has_help() {
         "usage",
         "login",
         "renew",
+        "key",
         "rename",
         "mv",
         "default",

@@ -357,6 +357,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Run(args) => commands::run::run(&paths, &cfg, &args),
         Command::Env(args) => commands::env::run(&paths, &cfg, &args),
         Command::Exec(args) => commands::exec::run(&paths, &cfg, &args),
+        Command::Key(args) => commands::key::run(&paths, &cfg, &args),
         Command::Remote(args) => commands::remote::run(&paths, &cfg, &args),
         Command::Devin(args) => commands::devin::run(&paths, &args),
         Command::RefreshLaunchers(args) => commands::refresh_launchers::run(&paths, &cfg, &args),
@@ -438,6 +439,10 @@ fn writes_config(command: &Command) -> bool {
         | Command::Rename(_)
         | Command::Share(_)
         | Command::Link(_) => true,
+        // Writes only the profile's key file, never config.toml, but under
+        // the lock so it never races `mcc add`, `delete` or `rename` of
+        // the same profile.
+        Command::Key(_) => true,
         Command::Project(args) => !matches!(args.action, cli::ProjectAction::List { .. }),
         // Switching signs profiles in and records them; even showing may
         // retire an older mcc's pointer.

@@ -7,9 +7,10 @@
 //! - helper mode (`mcc add --api-key-helper CMD`): the user's own command;
 //!   mcc stores nothing and never runs it;
 //! - managed mode (`--api-key-stdin`, `--api-key-prompt`): mcc writes the key
-//!   once to `~/.mcc/keys/<dir name>-<hash>.key` (0600, in a 0700
-//!   directory) and sets `apiKeyHelper` to `cat '<that file>'`. mcc never
-//!   reads the file again: Claude Code does, when it needs the key.
+//!   to `~/.mcc/keys/<dir name>-<hash>.key` (0600, in a 0700 directory) when
+//!   the profile is added or its key rotated (`mcc key rotate`, #164), and
+//!   sets `apiKeyHelper` to `cat '<that file>'`. mcc never reads the file:
+//!   Claude Code does, when it needs the key.
 //!
 //! The file is named after the profile's directory, never its alias, so a
 //! rename keeps it, the way Claude Code names a profile's Keychain item
@@ -75,14 +76,17 @@ pub fn parse_key(raw: &str) -> std::result::Result<ApiKey, String> {
 }
 
 /// `--api-key-stdin`: the key piped in. A terminal on stdin is refused
-/// (typing there would echo the key).
-pub fn read_stdin() -> Result<ApiKey> {
+/// (typing there would echo the key). `example` is the command the hints
+/// show, e.g. `mcc add api --api-key-stdin < key.txt`.
+pub fn read_stdin(example: &str) -> Result<ApiKey> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
         return Err(CliError::usage(
             "--api-key-stdin reads the key from a pipe, but stdin is a terminal",
         )
-        .hint("pipe it in, e.g. `mcc add api --api-key-stdin < key.txt`, or use --api-key-prompt to type it hidden")
+        .hint(format!(
+            "pipe it in, e.g. `{example}`, or use --api-key-prompt to type it hidden"
+        ))
         .into());
     }
     let mut raw = String::new();
@@ -93,18 +97,20 @@ pub fn read_stdin() -> Result<ApiKey> {
         .context("reading the API key from stdin")?;
     parse_key(&raw).map_err(|m| {
         CliError::usage(m)
-            .hint("pipe exactly one key, e.g. `mcc add api --api-key-stdin < key.txt`")
+            .hint(format!("pipe exactly one key, e.g. `{example}`"))
             .into()
     })
 }
 
 /// `--api-key-prompt`: the key typed at a hidden prompt. Without a
-/// terminal, a usage error pointing to `--api-key-stdin`.
-pub fn read_prompt() -> Result<ApiKey> {
+/// terminal, a usage error pointing to `--api-key-stdin`, as in `example`.
+pub fn read_prompt(example: &str) -> Result<ApiKey> {
     if !ui::is_interactive() {
         return Err(
             CliError::usage("--api-key-prompt needs a terminal to ask for the key")
-                .hint("pipe the key in with --api-key-stdin instead")
+                .hint(format!(
+                    "pipe the key in with --api-key-stdin instead, e.g. `{example}`"
+                ))
                 .into(),
         );
     }
@@ -167,8 +173,8 @@ pub fn check_helper(cmd: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// A key file written by [`write_key_file`], with the file it replaced
-/// moved aside, so a rollback can put it back ([`undo_write`]).
+/// A key file written by [`write_key_file`], with a hard link to the file
+/// it replaced, so a rollback can put it back ([`undo_write`]).
 #[derive(Debug, Clone)]
 pub struct Written {
     pub path: PathBuf,
@@ -177,8 +183,9 @@ pub struct Written {
 
 /// Write `key` to `path` (inside `~/.mcc/keys`, made 0700): created 0600
 /// with `O_EXCL` as a temporary file next to it, then renamed over `path`.
-/// A file already at `path` (kept by `mcc delete --keep-auth`) is moved
-/// aside first and comes back if the profile is rolled back.
+/// A file already at `path` (kept by `mcc delete --keep-auth`, or the key
+/// `mcc key rotate` replaces) is first hard-linked to a backup beside it,
+/// so `path` exists at every moment, and comes back on a rollback.
 pub fn write_key_file(path: &Path, key: &ApiKey) -> Result<Written> {
     let dir = path.parent().context("a key file has a directory")?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -203,10 +210,13 @@ pub fn write_key_file(path: &Path, key: &ApiKey) -> Result<Written> {
         return Err(e).with_context(|| format!("writing {}", tmp.display()));
     }
     let backup = if std::fs::symlink_metadata(path).is_ok() {
+        // A hard link, not a move: `path` keeps the old key until the
+        // rename below replaces it. One already there (a stale backup of
+        // another run with this PID) is never overwritten.
         let b = dir.join(format!(".{name}.mcc-backup-{pid}"));
-        if let Err(e) = std::fs::rename(path, &b) {
+        if let Err(e) = std::fs::hard_link(path, &b) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("moving {} aside", path.display()));
+            return Err(e).with_context(|| format!("backing up {}", path.display()));
         }
         Some(b)
     } else {
@@ -214,8 +224,9 @@ pub fn write_key_file(path: &Path, key: &ApiKey) -> Result<Written> {
     };
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
+        // `path` still holds the old key: only the extra link goes.
         if let Some(b) = &backup {
-            let _ = std::fs::rename(b, path);
+            let _ = std::fs::remove_file(b);
         }
         return Err(e).with_context(|| format!("writing {}", path.display()));
     }
@@ -225,17 +236,19 @@ pub fn write_key_file(path: &Path, key: &ApiKey) -> Result<Written> {
     })
 }
 
-/// Undo [`write_key_file`]: remove the new key file and put back the one
-/// it replaced.
+/// Undo [`write_key_file`]: put back the key file it replaced, renamed
+/// over the new one in one step, or remove the new one when it replaced
+/// none.
 pub fn undo_write(w: &Written) -> Result<()> {
-    fsutil::remove_any(&w.path)?;
-    if let Some(b) = &w.backup {
-        std::fs::rename(b, &w.path).with_context(|| format!("restoring {}", w.path.display()))?;
+    match &w.backup {
+        Some(b) => {
+            std::fs::rename(b, &w.path).with_context(|| format!("restoring {}", w.path.display()))
+        }
+        None => fsutil::remove_any(&w.path),
     }
-    Ok(())
 }
 
-/// Keep [`write_key_file`]'s result: drop the replaced key moved aside.
+/// Keep [`write_key_file`]'s result: drop the backup of the replaced key.
 pub fn keep_write(w: &Written) -> Result<()> {
     match &w.backup {
         Some(b) => fsutil::remove_any(b),
@@ -343,6 +356,47 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["api-00000000.key"]);
+    }
+
+    /// B2 of #164: the old key file is backed up with a hard link, never
+    /// moved aside, so a stale backup of the same name makes the write fail
+    /// with the old key still in place and nothing else changed; undoing a
+    /// first write leaves the directory empty.
+    #[test]
+    fn a_stale_backup_stops_the_write_and_keeps_the_old_key() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("keys/api-00000000.key");
+        let names = || {
+            let mut n: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            n.sort();
+            n
+        };
+        let w = write_key_file(&path, &parse_key("sk-ant-test-fixture").unwrap()).unwrap();
+        keep_write(&w).unwrap();
+        let stale = path.parent().unwrap().join(format!(
+            ".api-00000000.key.mcc-backup-{}",
+            std::process::id()
+        ));
+        std::fs::write(&stale, "stale").unwrap();
+        let before = names();
+
+        assert!(write_key_file(&path, &parse_key("sk-ant-test-other").unwrap()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "sk-ant-test-fixture"
+        );
+        assert_eq!(std::fs::read_to_string(&stale).unwrap(), "stale");
+        assert_eq!(names(), before, "no temporary file left");
+
+        // No file there before: undone, nothing is left.
+        std::fs::remove_file(&stale).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let w = write_key_file(&path, &parse_key("sk-ant-test-other").unwrap()).unwrap();
+        undo_write(&w).unwrap();
+        assert!(names().is_empty(), "{:?}", names());
     }
 
     #[test]

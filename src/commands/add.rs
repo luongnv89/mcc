@@ -117,15 +117,18 @@ enum KeySource {
     Managed(api_key::ApiKey),
 }
 
+/// The managed-key example the key prompts' hints show.
+const ADD_EXAMPLE: &str = "mcc add api --api-key-stdin < key.txt";
+
 /// The key source of an API-key `mcc add` (`None` for a Claude login),
 /// with a managed key read now, before anything is created.
 fn key_source(args: &AddArgs) -> Result<Option<KeySource>> {
     Ok(if let Some(cmd) = &args.api_key_helper {
         Some(KeySource::Helper(cmd.clone()))
     } else if args.api_key_stdin {
-        Some(KeySource::Managed(api_key::read_stdin()?))
+        Some(KeySource::Managed(api_key::read_stdin(ADD_EXAMPLE)?))
     } else if args.api_key_prompt {
-        Some(KeySource::Managed(api_key::read_prompt()?))
+        Some(KeySource::Managed(api_key::read_prompt(ADD_EXAMPLE)?))
     } else {
         None
     })

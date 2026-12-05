@@ -49,13 +49,14 @@ There are two modes.
   prints the command.
 - **Managed mode** (`--api-key-stdin`, `--api-key-prompt`): mcc reads the key
   from stdin (a pipe; a terminal is refused) or from a hidden prompt (a
-  terminal is needed), and writes it **once** to
-  `~/.mcc/keys/<profile dir name>-<8 hex>.key`. The 8 hex characters are the
+  terminal is needed), and writes it to
+  `~/.mcc/keys/<profile dir name>-<8 hex>.key` when the profile is added or
+  its key rotated ([below](#rotating-the-key)). The 8 hex characters are the
   start of the SHA-256 of the profile's directory, the same way Claude Code
   names a profile's Keychain item. The file is created `0600` (a temporary
   file opened with `O_EXCL`, then renamed into place) in a `0700`
   directory. `apiKeyHelper` is then `cat '<that file>'`. mcc never reads the
-  file again: Claude Code does, when it needs the key.
+  file: Claude Code does, when it needs the key.
 
 This is the one credential mcc stores. It never reads or moves a Claude
 subscription login.
@@ -70,6 +71,44 @@ still there, `mcc delete` leaves it too and prints its path. With
 `mcc delete --keep-auth` the file stays and mcc prints where it is. Adding
 the profile again then replaces it, and puts the old one back if the add
 fails.
+
+## Rotating the key
+
+```console
+$ mcc key rotate api --api-key-stdin < new-key.txt
+$ mcc key rotate api --api-key-prompt
+```
+
+`mcc key rotate ALIAS` replaces the key of a managed-mode profile without
+deleting and adding it again. The new key is read as `mcc add` reads one
+(a pipe or a hidden prompt, never an argument; a value containing `sk-ant-`
+given as the alias is refused before anything prints or logs it) and written
+over the profile's key file the same way: a `0600` temporary file is
+renamed over it, after a hard link to the old file is made beside it, so the
+file is never missing and a failure leaves the old key in place. The backup
+goes once the new key is in place. The file is the one named after the
+profile's directory, so a renamed profile rotates the same file.
+
+Nothing else changes: the alias, `config.toml` (with the budget),
+`settings.json` and its `apiKeyHelper` (which already names the file), the
+settings overlay, and the spend ledgers under `~/.mcc/state/<profile>/cost`
+stay byte for byte, so the month's estimate goes on. The key is never printed
+or logged; the output names the file.
+
+New sessions of the profile use the new key. Claude Code caches the
+helper's output, 5 minutes by default
+(`CLAUDE_CODE_API_KEY_HELPER_TTL_MS`), so a session already running
+switches once that expires or when it restarts. Revoke the old key in the
+Console after that.
+
+Refused, with exit 2 and before any key is read:
+
+- the default profile (`default`, `claude`), which is never an API-key
+  profile;
+- a profile that signs in with a Claude login (`mcc login` renews it);
+- a helper-mode profile, or one whose `apiKeyHelper` is no longer the `cat`
+  command mcc wrote (edited by hand, or `settings.json` gone): mcc stores no
+  key for it. Change the key where your helper reads it.
 
 ## Starting it without your shell's key
 
@@ -170,7 +209,8 @@ the row. Other profiles' objects are unchanged.
 ## Commands that don't apply
 
 - `mcc login` (and `mcc renew`) refuse an API-key profile in both modes,
-  before running `claude`: there is no Claude login to renew. They refuse
+  before running `claude`: there is no Claude login to renew. For a
+  managed-mode profile they point to `mcc key rotate`. They refuse
   `mcc login default` too when `~/.claude`'s settings give Claude Code a key
   (`apiKeyHelper` or `env.ANTHROPIC_API_KEY`).
 - `mcc usage --all` never refreshes an API-key profile's token: the

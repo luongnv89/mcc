@@ -54,12 +54,19 @@ pub fn run(paths: &Paths, cfg: &Config, args: &LoginArgs) -> Result<()> {
     // #132: before anything looks for or runs `claude`, in both modes.
     if profile.api_key || (is_default && crate::config::settings_use_api_key(&paths.default_dir)) {
         let name = &profile.name;
+        let dir = profile.config_dir.as_deref().unwrap_or(&paths.default_dir);
+        // #164: a key mcc stores rotates in place; any other is the user's.
+        let hint = if crate::api_key::managed_key_of(paths, dir).is_some() {
+            format!(
+                "to use another key, run `mcc key rotate {name} --api-key-stdin < key.txt` (or --api-key-prompt)"
+            )
+        } else {
+            "Claude Code gets its key from apiKeyHelper (or env.ANTHROPIC_API_KEY) in its settings.json; to use another key, change it where that helper or setting reads it".to_string()
+        };
         return Err(CliError::usage(format!(
             "`{name}` uses an API key: it has no Claude login to renew"
         ))
-        .hint(format!(
-            "Claude Code gets its key from apiKeyHelper (or env.ANTHROPIC_API_KEY) in its settings.json; to use another key, run `mcc delete {name}` and add it again with --api-key-stdin"
-        ))
+        .hint(hint)
         .into());
     }
     let config_dir = profile

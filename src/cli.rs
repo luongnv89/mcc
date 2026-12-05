@@ -167,7 +167,7 @@ pub enum Command {
 
     /// Add a Claude Code profile (creates the default one if ~/.claude is missing)
     #[command(
-        after_help = "Examples:\n  mcc add                       Interactive: asks for alias and setup\n  mcc add work --clone          Copy the default's setup (no credentials), then log in\n  mcc add lab --fresh --no-login\n  mcc add side --clone --label personal\n  mcc add work --clone --label \"Acme (work)\" --color blue\n  mcc add work --clone --email me@acme.com --sso\n\n--email and --sso are passed to `claude auth login`: --email pre-fills the\naddress on the sign-in page and --sso forces the SSO flow. mcc does not\nprint the --email address itself, and mcc.log records it as <redacted>\n(the signed-in account's email is shown and logged as usual). An Anthropic\nConsole sign-in (API usage billing) gets a warning: Claude Code stores it\noutside the profile's directory, so profiles don't keep it separate.\n\nAfter logging in, mcc records the account's email and organization under\n[profiles.ALIAS.account] in ~/.mcc/config.toml (shown by `mcc list`) and\nwarns when another profile is already logged in to the same account. It\nthen asks for an optional label, such as \"personal\" or the work\norganization; --label sets it without asking, and -y skips it. --color\nshows the profile's name in that color in `mcc list`, `mcc run` and the\n`mcc statusline --prefix` segment. `mcc config set profiles.ALIAS.label`\nand `profiles.ALIAS.color` change either later.\n\nAPI-key profiles: --api-key-stdin, --api-key-prompt or --api-key-helper CMD\nmake a profile that uses an Anthropic API key (API usage billing) instead of\na Claude login, through Claude Code's apiKeyHelper in the profile's\nsettings.json. With --api-key-helper, Claude Code runs your command to get\nthe key and mcc stores nothing. With the other two, mcc writes the key once\nto a 0600 file under ~/.mcc/keys (named after the profile's directory) and\nnever reads it again; apiKeyHelper cats that file. A key is never accepted\nas an argument. mcc skips the sign-in, installs its statusline in the\nprofile (its settings overlay) to estimate the month's spend, and starts the\nprofile with ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN unset, so a key in\nyour shell can't replace it. --budget USD sets a monthly budget to compare\nwith (`mcc config set profiles.ALIAS.api_budget_usd` changes it). `mcc list`\nand `mcc usage` show API-key profiles apart, without 5-hour or weekly\nwindows. The default profile is never an API-key profile.\n  mcc add api --fresh --api-key-stdin --budget 50 < key.txt\n  mcc add api --clone --api-key-helper \"op read op://Private/anthropic/key\"\n\nAfter it finishes, start the profile with its alias, e.g. `work`."
+        after_help = "Examples:\n  mcc add                       Interactive: asks for alias and setup\n  mcc add work --clone          Copy the default's setup (no credentials), then log in\n  mcc add lab --fresh --no-login\n  mcc add side --clone --label personal\n  mcc add work --clone --label \"Acme (work)\" --color blue\n  mcc add work --clone --email me@acme.com --sso\n\n--email and --sso are passed to `claude auth login`: --email pre-fills the\naddress on the sign-in page and --sso forces the SSO flow. mcc does not\nprint the --email address itself, and mcc.log records it as <redacted>\n(the signed-in account's email is shown and logged as usual). An Anthropic\nConsole sign-in (API usage billing) gets a warning: Claude Code stores it\noutside the profile's directory, so profiles don't keep it separate.\n\nAfter logging in, mcc records the account's email and organization under\n[profiles.ALIAS.account] in ~/.mcc/config.toml (shown by `mcc list`) and\nwarns when another profile is already logged in to the same account. It\nthen asks for an optional label, such as \"personal\" or the work\norganization; --label sets it without asking, and -y skips it. --color\nshows the profile's name in that color in `mcc list`, `mcc run` and the\n`mcc statusline --prefix` segment. `mcc config set profiles.ALIAS.label`\nand `profiles.ALIAS.color` change either later.\n\nAPI-key profiles: --api-key-stdin, --api-key-prompt or --api-key-helper CMD\nmake a profile that uses an Anthropic API key (API usage billing) instead of\na Claude login, through Claude Code's apiKeyHelper in the profile's\nsettings.json. With --api-key-helper, Claude Code runs your command to get\nthe key and mcc stores nothing. With the other two, mcc writes the key to a\n0600 file under ~/.mcc/keys (named after the profile's directory) when the\nprofile is added or its key rotated (`mcc key rotate`), and never reads it;\napiKeyHelper cats that file. A key is never accepted\nas an argument. mcc skips the sign-in, installs its statusline in the\nprofile (its settings overlay) to estimate the month's spend, and starts the\nprofile with ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN unset, so a key in\nyour shell can't replace it. --budget USD sets a monthly budget to compare\nwith (`mcc config set profiles.ALIAS.api_budget_usd` changes it). `mcc list`\nand `mcc usage` show API-key profiles apart, without 5-hour or weekly\nwindows. The default profile is never an API-key profile.\n  mcc add api --fresh --api-key-stdin --budget 50 < key.txt\n  mcc add api --clone --api-key-helper \"op read op://Private/anthropic/key\"\n\nAfter it finishes, start the profile with its alias, e.g. `work`."
     )]
     Add(AddArgs),
 
@@ -322,6 +322,30 @@ pub enum Command {
     )]
     Login(LoginArgs),
 
+    /// Manage an API-key profile's key: `mcc key rotate` replaces it
+    #[command(after_help = concat!(
+        "Examples:\n",
+        "  mcc key rotate api --api-key-stdin < new-key.txt\n",
+        "  mcc key rotate api --api-key-prompt   Type the new key at a hidden prompt\n",
+        "\n",
+        "`mcc key rotate ALIAS` replaces the key of an API-key profile added with\n",
+        "--api-key-stdin or --api-key-prompt: mcc writes the new key over the 0600\n",
+        "file under ~/.mcc/keys that the profile's apiKeyHelper reads, in one step\n",
+        "(the file is never missing, and a failure keeps the old key). Nothing else\n",
+        "changes: the alias, settings.json and its apiKeyHelper, the budget and the\n",
+        "spend recorded so far stay as they are. The key is never accepted as an\n",
+        "argument, and never printed or logged.\n",
+        "\n",
+        "New sessions of the profile use the new key. Claude Code caches the\n",
+        "apiKeyHelper's output (5 minutes by default), so a running session switches\n",
+        "once that expires or when it restarts: revoke the old key after that.\n",
+        "\n",
+        "The default profile, profiles that sign in with a Claude login, and\n",
+        "profiles whose apiKeyHelper is your own command (--api-key-helper; mcc\n",
+        "stores no key for them) are refused, before any key is read."
+    ))]
+    Key(KeyArgs),
+
     /// Delete a profile: log out, remove its directory, command and shell alias
     #[command(
         visible_alias = "rm",
@@ -350,7 +374,7 @@ pub enum Command {
 
     /// Show or change the account of the default profile (~/.claude), the one plain `claude` starts
     #[command(
-        after_help = "Examples:\n  mcc default                    Show the account ~/.claude is signed in to\n  mcc default work               Trade accounts: ~/.claude takes `work`'s account, `work` takes the old one\n  mcc default --new              Sign ~/.claude in to another account (offers to keep the old one as a profile)\n  mcc default --new --email me@acme.com --keep-as personal\n\n~/.claude is always the default profile: plain `claude`, `mcc run` outside\nprojects, IDEs and scripts start it. `mcc default` changes the account it is\nsigned in to by logging it out and signing it in again (`claude auth logout`,\nthen `claude auth login` in the browser). Its setup, history and sessions\nstay where they are. mcc never reads or moves a Claude login (an API-key\nprofile's key, which `mcc add` writes once to ~/.mcc/keys, is the one\ncredential it stores; see `mcc help add`).\n\n`mcc default PROFILE` hands ~/.claude the account PROFILE is signed in to.\nThat account is already on this machine, so mcc asks first, then swaps:\n~/.claude signs in to PROFILE's account, and PROFILE signs out and in to the\naccount ~/.claude had, so both accounts stay reachable. Two browser sign-ins,\neach pre-filled with the account it expects (`--email`, where Claude Code has\nit); mcc checks that each landed on that account (and organization) before\ngoing on, and stops with the exact state and a recovery command otherwise.\nOnce ~/.claude is verified, mcc forgets both profiles' cached usage and\nPROFILE's recorded account and label, and moves the projects mapped to either\nprofile with their account (asked first; -y moves them, --keep-projects\nleaves them); after PROFILE's sign-in it records PROFILE's new account and\nasks for its label (--label, or none with -y). Each profile keeps its history\nand sessions, so mcc warns when the accounts are in different organizations.\n\n`mcc default --new` signs ~/.claude in to another account. When no profile\nholds the account it is signed in to now, mcc offers to keep it as a new\nprofile first (`mcc add --clone`, signed in to that account; --keep-as ALIAS\nnames it, -y alone just signs it out). When the new account (--email, or the\none you signed in to) turns out to be a profile's, mcc asks to swap instead,\nas `mcc default PROFILE` does.\n\nClose running Claude Code sessions of the profiles involved first: a sign-out\nends their login. A trade refuses Console (API billing) sign-ins, API-key\nprofiles (they have no Claude account to trade), and session-sharing profiles that would end up sharing across organizations;\n`--new` signs a Console sign-in out after a warning (no profile can keep it).\nmcc runs `claude` with the credential variables (ANTHROPIC_API_KEY…) removed,\nso it sees each profile's stored login. Even plain `mcc default` asks\n`claude auth status`. An older mcc's\n`mcc default PROFILE` pointer (`default_profile` and the `# >>> mcc:default\n>>>` block that made plain `claude` start another profile) is removed the\nnext time mcc runs."
+        after_help = "Examples:\n  mcc default                    Show the account ~/.claude is signed in to\n  mcc default work               Trade accounts: ~/.claude takes `work`'s account, `work` takes the old one\n  mcc default --new              Sign ~/.claude in to another account (offers to keep the old one as a profile)\n  mcc default --new --email me@acme.com --keep-as personal\n\n~/.claude is always the default profile: plain `claude`, `mcc run` outside\nprojects, IDEs and scripts start it. `mcc default` changes the account it is\nsigned in to by logging it out and signing it in again (`claude auth logout`,\nthen `claude auth login` in the browser). Its setup, history and sessions\nstay where they are. mcc never reads or moves a Claude login (an API-key\nprofile's key, whose file under ~/.mcc/keys mcc writes when the profile is\nadded or its key rotated, and never reads, is the one credential it stores;\nsee `mcc help add`).\n\n`mcc default PROFILE` hands ~/.claude the account PROFILE is signed in to.\nThat account is already on this machine, so mcc asks first, then swaps:\n~/.claude signs in to PROFILE's account, and PROFILE signs out and in to the\naccount ~/.claude had, so both accounts stay reachable. Two browser sign-ins,\neach pre-filled with the account it expects (`--email`, where Claude Code has\nit); mcc checks that each landed on that account (and organization) before\ngoing on, and stops with the exact state and a recovery command otherwise.\nOnce ~/.claude is verified, mcc forgets both profiles' cached usage and\nPROFILE's recorded account and label, and moves the projects mapped to either\nprofile with their account (asked first; -y moves them, --keep-projects\nleaves them); after PROFILE's sign-in it records PROFILE's new account and\nasks for its label (--label, or none with -y). Each profile keeps its history\nand sessions, so mcc warns when the accounts are in different organizations.\n\n`mcc default --new` signs ~/.claude in to another account. When no profile\nholds the account it is signed in to now, mcc offers to keep it as a new\nprofile first (`mcc add --clone`, signed in to that account; --keep-as ALIAS\nnames it, -y alone just signs it out). When the new account (--email, or the\none you signed in to) turns out to be a profile's, mcc asks to swap instead,\nas `mcc default PROFILE` does.\n\nClose running Claude Code sessions of the profiles involved first: a sign-out\nends their login. A trade refuses Console (API billing) sign-ins, API-key\nprofiles (they have no Claude account to trade), and session-sharing profiles that would end up sharing across organizations;\n`--new` signs a Console sign-in out after a warning (no profile can keep it).\nmcc runs `claude` with the credential variables (ANTHROPIC_API_KEY…) removed,\nso it sees each profile's stored login. Even plain `mcc default` asks\n`claude auth status`. An older mcc's\n`mcc default PROFILE` pointer (`default_profile` and the `# >>> mcc:default\n>>>` block that made plain `claude` start another profile) is removed the\nnext time mcc runs."
     )]
     Default(DefaultArgs),
 
@@ -904,6 +928,33 @@ pub struct LoginArgs {
     /// Ask Claude Code to refresh the access token instead of signing in (no browser; usually leaves the login deadline as it is)
     #[arg(long)]
     pub refresh_only: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct KeyArgs {
+    #[command(subcommand)]
+    pub action: KeyAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeyAction {
+    /// Replace the API key of an API-key profile, keeping everything else
+    #[command(
+        group = clap::ArgGroup::new("api_key").required(true).multiple(false),
+        after_help = "Examples:\n  mcc key rotate api --api-key-stdin < new-key.txt\n  mcc key rotate api --api-key-prompt\n\nNew sessions use the new key; a running session switches once Claude Code's\napiKeyHelper cache expires (5 minutes by default) or when it restarts, so\nrevoke the old key after that. See `mcc help key`."
+    )]
+    Rotate {
+        /// API-key profile whose key to replace
+        alias: String,
+
+        /// Type the new key at a hidden prompt (needs a terminal)
+        #[arg(long, group = "api_key")]
+        api_key_prompt: bool,
+
+        /// Read the new key from stdin (a pipe, e.g. `< key.txt`; a terminal is refused)
+        #[arg(long, group = "api_key")]
+        api_key_stdin: bool,
+    },
 }
 
 #[derive(Debug, Args)]
