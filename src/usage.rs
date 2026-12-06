@@ -1273,8 +1273,9 @@ pub fn save_point(
 
 /// Save each live result that has usage to the statusline cache
 /// (`~/.mcc/state/<name>/usage.json`), as the record `mcc statusline` writes,
-/// so a later `mcc usage` without `--all` shows it with its age. An
-/// unavailable result leaves that profile's cache as it was. When the
+/// so a later `mcc usage` without `--all` shows it with its age. It
+/// replaces what is cached there. An unavailable result leaves that
+/// profile's cache as it was. When the
 /// profile's account is still the one `lookup` (taken before the lookups)
 /// recorded, the record and the result name it ([`Usage::measured_by`])
 /// and its usage export is written. Best effort: a failed write is logged,
@@ -1301,9 +1302,11 @@ pub fn save_to_cache(
             }
         }
         let path = paths.profile_state_dir(&t.name).join(USAGE_FILE);
-        // Merged with what the status line cached (#153).
-        match crate::usage_export::save_cache(&path, record, now) {
-            Ok(record) => {
+        // As it is, never merged with what the status line cached (#153):
+        // the server's answer now replaces it, also when it is lower
+        // inside the same window (limits reset early).
+        match crate::commands::statusline::write_json(&path, &record) {
+            Ok(()) => {
                 crate::log::write("INFO", &format!("usage {}: saved to the cache", t.name));
                 if !t.api_key {
                     export(

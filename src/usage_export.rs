@@ -44,9 +44,11 @@
 //! that left the cache in place would get wrong. A cache written by an
 //! older mcc carries no account, so it is never exported.
 //!
-//! Every writer merges the cache and the export with what is already there
-//! ([`save_cache`], [`merge_record`]), so that within one account the
-//! numbers never step backwards inside a window (#153).
+//! The status-line shim merges the cache and the export with what is
+//! already there ([`save_cache`], [`merge_record`]), so that within one
+//! account its sessions never step the numbers backwards inside a window
+//! (#153). A live lookup (`mcc usage --all`) replaces both: it is what the
+//! server says now.
 //!
 //! The contract (README, `docs/mcc-usage-1.schema.json`): fields are only
 //! ever added; a change that breaks readers bumps the `schema` major.
@@ -460,10 +462,11 @@ pub fn write(
     if borrowed && !MeasuredBy::of_record(record).is_some_and(|m| m.is_exactly(&identity)) {
         return Ok(());
     }
-    // Numbers measured elsewhere replace the export, never merge (#153):
-    // their organization type is not known, and their cache write replaced
-    // the cache's numbers too.
-    write_as(paths, alias, &identity, record, source, now, !borrowed)
+    // Never merged (#153), as their cache write replaced the cache's numbers
+    // too: a live lookup is what the server says now, lower than what is
+    // stored or not (limits reset inside a window), and the organization
+    // type of numbers measured elsewhere is not known.
+    write_as(paths, alias, &identity, record, source, now, false)
 }
 
 /// What [`write`] checks before it writes.
@@ -549,10 +552,10 @@ fn write_as(
 // Numbers that never step backwards within a window (#153)
 // ---------------------------------------------------------------------------
 //
-// Several Claude Code sessions on one profile (and `mcc usage --all`) write
-// the same cache and export, each with what it saw last; a session that
-// refreshed a little earlier would write lower numbers back. Usage only
-// rises inside a window, so each writer reads what is there and merges it
+// Several Claude Code sessions on one profile write the same cache and
+// export, each with what it saw last; a session that refreshed a little
+// earlier would write lower numbers back. Between sessions usage only
+// rises inside a window, so the shim reads what is there and merges it
 // with what it is about to write, per window:
 //
 // - the same `resets_at` (the same window; resets less than
@@ -582,6 +585,13 @@ fn write_as(
 // type is not known) never merge, in the cache (they name no `org_type`)
 // or in the export ([`Guard::Borrowed`], and `source` `remote` on either
 // side): they replace what is there, as before.
+//
+// Nor does a live lookup (`mcc usage --all`, [`Guard::Own`]): the server's
+// answer now is newer than anything a session saw, and it is the only way
+// a number lowered inside a window (limits reset early, the same
+// `resets_at`) reaches the files. Merged, the stored 100% would win over
+// the live 0% for [`MERGE_MAX_AGE`], again after each lookup that left the
+// file's time where it was.
 //
 // No lock: a read, a merge and the same atomic write as before. Two writers
 // racing may still lose one's merge (the last rename wins), never more.
@@ -2679,11 +2689,21 @@ mod tests {
         let g = Guard::Borrowed(&lookup);
         write(&paths, &cfg, "default", &point, Source::Statusline, now, g).unwrap();
         assert_eq!(seven(), Some(50.0));
-        // The profile's own numbers still merge.
+        // So does the profile's own live lookup, lower or not; a session's
+        // lower numbers after it still merge.
         let g = Guard::Own(&lookup);
         let own = rec(now, None, Some((40.0, r7)), None);
         write(&paths, &cfg, "default", &own, Source::Live, now, g).unwrap();
-        assert_eq!(seven(), Some(50.0));
+        assert_eq!(seven(), Some(40.0));
+        write_for_session(
+            &paths,
+            "default",
+            &a,
+            &rec(now, None, Some((30.0, r7)), None),
+            now,
+        )
+        .unwrap();
+        assert_eq!(seven(), Some(40.0));
     }
 
     #[test]

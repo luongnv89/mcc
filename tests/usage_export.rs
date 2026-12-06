@@ -628,8 +628,10 @@ fn two_sessions_of_one_profile_never_step_the_numbers_backwards() {
 }
 
 #[test]
-fn a_live_lookup_never_steps_the_numbers_backwards_either() {
-    // #153: `mcc usage --all` merges with what is cached and exported too.
+fn a_live_lookup_replaces_the_numbers_even_when_lower() {
+    // `mcc usage --all` is what the server says now: it replaces what is
+    // cached and exported, also with lower numbers in the same window
+    // (limits reset early), which a merge (#153) would hold back.
     let sb = usage_sandbox();
     let mut state = json(sb.read(".claude.json").as_bytes());
     state["oauthAccount"]["accountUuid"] = json!(ACCOUNT_UUID);
@@ -653,25 +655,26 @@ fn a_live_lookup_never_steps_the_numbers_backwards_either() {
             .assert()
             .success();
     };
-    lookup(50.0, 30.0);
-    lookup(40.0, 31.0);
+    lookup(50.0, 100.0);
+    lookup(40.0, 0.0);
     let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
-    assert_eq!(cache["five_hour"]["used_percentage"], 50.0, "{cache}");
-    assert_eq!(cache["seven_day"]["used_percentage"], 31.0, "{cache}");
+    assert_eq!(cache["five_hour"]["used_percentage"], 40.0, "{cache}");
+    assert_eq!(cache["seven_day"]["used_percentage"], 0.0, "{cache}");
     let d = export(&sb, "default");
     assert_eq!(d["source"], "live");
     assert_eq!(d["account_uuid"], ACCOUNT_UUID);
-    assert_eq!(d["five_hour"]["used_percentage"], 50.0);
-    assert_eq!(d["seven_day"]["used_percentage"], 31.0);
+    assert_eq!(d["five_hour"]["used_percentage"], 40.0);
+    assert_eq!(d["seven_day"]["used_percentage"], 0.0);
     assert_no_secrets(&sb);
 }
 
 #[test]
-fn the_status_line_and_a_live_lookup_a_fraction_of_a_second_apart_share_a_window() {
+fn a_live_lookup_replaces_what_the_status_line_cached_and_the_next_refresh_merges() {
+    // The live lookup replaces the status line's numbers, lower or not.
     // The status line gives whole epoch seconds; the usage API gives a
     // fraction of a second earlier, which the cache cuts to the second
-    // before. Still one window: the live lookup's lower number doesn't
-    // replace the status line's, nor is it taken for an older window.
+    // before. Still one window for the session's next refresh: its lower
+    // number doesn't replace the live one, its higher one does.
     let sb = usage_sandbox();
     let mut state = json(sb.read(".claude.json").as_bytes());
     state["oauthAccount"]["accountUuid"] = json!(ACCOUNT_UUID);
@@ -704,12 +707,23 @@ fn the_status_line_and_a_live_lookup_a_fraction_of_a_second_apart_share_a_window
         .assert()
         .success();
     let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
-    assert_eq!(cache["five_hour"]["used_percentage"], 60.0, "{cache}");
+    assert_eq!(cache["five_hour"]["used_percentage"], 55.0, "{cache}");
     assert_eq!(cache["seven_day"]["used_percentage"], 35.0, "{cache}");
     let d = export(&sb, "default");
-    assert_eq!(d["five_hour"]["used_percentage"], 60.0);
+    assert_eq!(d["five_hour"]["used_percentage"], 55.0);
     assert_eq!(d["seven_day"]["used_percentage"], 35.0);
     assert_eq!(d["account_uuid"], ACCOUNT_UUID);
+    sb.mcc()
+        .arg("statusline")
+        .write_stdin(status_of((50.0, r5), (36.0, r7)))
+        .assert()
+        .success();
+    let cache = json(sb.read(".mcc/state/default/usage.json").as_bytes());
+    assert_eq!(cache["five_hour"]["used_percentage"], 55.0, "{cache}");
+    assert_eq!(cache["seven_day"]["used_percentage"], 36.0, "{cache}");
+    let d = export(&sb, "default");
+    assert_eq!(d["five_hour"]["used_percentage"], 55.0);
+    assert_eq!(d["seven_day"]["used_percentage"], 36.0);
 }
 
 #[test]
