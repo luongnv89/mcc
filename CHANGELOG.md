@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Fixed
+
+- `mcc usage` no longer shows an account as still used up after `mcc usage --all` just showed it reset. When Anthropic lowers an account's usage inside a window (limits reset early, the same `resets_at`), the live lookup showed the new number but saved the old, higher one: since 0.15.0 its write merged with the usage cache (`~/.mcc/state/<alias>/usage.json`) and the usage export, where the higher number of a window wins for 10 minutes, and each `--all` in that time kept it there. A live lookup now replaces both files with what the server says. The status-line shim still merges its sessions' numbers as before.
+
 ## [0.16.0] - 2026-12-05
 
 mcc can now replace the API key of an API-key profile in place: `mcc key rotate ALIAS --api-key-stdin` (or `--api-key-prompt`) swaps the key mcc stores for that profile without deleting and adding it again, so its alias, settings, budget and the spend recorded so far stay as they were. The new key is read as `mcc add` reads one, never as an argument, and is never printed or logged. New sessions use it at once; running sessions switch once Claude Code's `apiKeyHelper` cache expires (5 minutes by default) or when they restart. `mcc login` on such a profile now points to `mcc key rotate`.
