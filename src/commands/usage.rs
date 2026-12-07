@@ -340,12 +340,123 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
     show(paths, cfg, args, true)
 }
 
+/// The one-time notices shown before usage is first read a certain way:
+/// each live lookup's ([`usage::LIVE_DISCLOSURE`], Devin's
+/// [`usage::DEVIN_LIVE_DISCLOSURE`]) and the other machines'
+/// ([`MACHINES_DISCLOSURE`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Notices {
+    pub live: bool,
+    pub devin: bool,
+    pub machines: bool,
+}
+
+impl Notices {
+    fn any(self) -> bool {
+        self.live || self.devin || self.machines
+    }
+
+    fn texts(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.live, usage::LIVE_DISCLOSURE),
+            (self.devin, usage::DEVIN_LIVE_DISCLOSURE),
+            (self.machines, MACHINES_DISCLOSURE),
+        ]
+        .into_iter()
+        .filter_map(|(due, text)| due.then_some(text))
+    }
+}
+
+/// Whether the profiles' live usage lookup is on with its notice not shown
+/// yet: `[usage] live = true` without `live_disclosed_at`, `MCC_NO_USAGE`
+/// unset.
+pub(crate) fn live_disclosure_due(cfg: &Config) -> bool {
+    cfg.usage.live && cfg.usage.live_disclosed_at.is_none() && !usage::disabled_by_env()
+}
+
+/// Whether Devin's live usage lookup is on with its notice not shown yet
+/// (#124): as [`live_disclosure_due`], with `devin_disclosed_at`, and Devin
+/// set up here (its CLI's login file exists).
+pub(crate) fn devin_disclosure_due(cfg: &Config, paths: &Paths) -> bool {
+    cfg.usage.live
+        && cfg.usage.devin_disclosed_at.is_none()
+        && !usage::disabled_by_env()
+        && devin::detected(paths)
+}
+
+/// The notices `mcc usage` with `args` is about to need. Another machine
+/// reading this one gets none: it reads the cache unless it asked for
+/// --all, which has its note. `mcc usage devin` looks up Devin alone, and
+/// `mcc usage PROFILE` no Devin. The other machines' notice (#130) is due
+/// as it reads them.
+pub(crate) fn notices_due(cfg: &Config, args: &UsageArgs, paths: &Paths) -> Notices {
+    if args.machine_protocol {
+        return Notices::default();
+    }
+    let devin_only =
+        args.profile.as_deref() == Some(devin::NAME) && !cfg.profiles.contains_key(devin::NAME);
+    Notices {
+        live: !devin_only && live_disclosure_due(cfg),
+        devin: (args.profile.is_none() || devin_only) && devin_disclosure_due(cfg, paths),
+        machines: fans_out(cfg, args) && cfg.usage.machines_disclosed_at.is_none(),
+    }
+}
+
+/// Shows the notices `due` says `cfg` needs and records that they were, in
+/// config.toml. Nothing due: no lock, no write. Else, unless `locked` (the
+/// caller holds the lock), it takes the lock and re-reads the config under
+/// it into `cfg`, asking `due` again: another mcc may have changed it or
+/// shown them meanwhile. A lock or save error is returned before any
+/// lookup. Returns the notices shown.
+pub(crate) fn disclose(
+    paths: &Paths,
+    cfg: &mut Config,
+    locked: bool,
+    due: impl Fn(&Config) -> Notices,
+) -> Result<Notices> {
+    if !due(cfg).any() {
+        return Ok(Notices::default());
+    }
+    let _lock = if locked {
+        None
+    } else {
+        let l = crate::config::lock(paths)?;
+        *cfg = Config::load(&paths.config_file)?;
+        Some(l)
+    };
+    let shown = due(cfg);
+    if !shown.any() {
+        return Ok(shown);
+    }
+    let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    for text in shown.texts() {
+        eprintln!("{text}");
+    }
+    if shown.live {
+        cfg.usage.live_disclosed_at = Some(now.clone());
+        crate::log::write("INFO", "live usage lookup disclosure shown");
+    }
+    if shown.devin {
+        cfg.usage.devin_disclosed_at = Some(now.clone());
+        crate::log::write("INFO", "Devin live usage lookup disclosure shown");
+    }
+    if shown.machines {
+        cfg.usage.machines_disclosed_at = Some(now);
+        crate::log::write("INFO", "other machines disclosure shown");
+    }
+    cfg.save(&paths.config_file)?;
+    Ok(shown)
+}
+
 /// `mcc usage --watch SECS` (#168): the table, redrawn every `secs` seconds
 /// with the config read again each time (a profile added meanwhile shows),
 /// until Ctrl+C, which exits 0 (see `main::install_ctrlc_handler`). On a
 /// terminal each refresh replaces the last one on screen; piped, they
 /// follow each other. --all's note is printed with the first table only.
-pub fn watch(paths: &Paths, cfg: &Config, args: &UsageArgs, secs: u64) -> Result<()> {
+/// A one-time notice a refresh needs, with the config as it is then, is
+/// shown before its lookups, the first time as later (#171); `locked`: the
+/// caller holds the config lock (the first run's setup took it).
+pub fn watch(paths: &Paths, cfg: &Config, args: &UsageArgs, secs: u64, locked: bool) -> Result<()> {
     // Undocumented, for tests: stop after this many refreshes, and wait
     // this long between them instead.
     let ticks: Option<u64> = std::env::var("MCC_WATCH_TICKS")
@@ -362,9 +473,16 @@ pub fn watch(paths: &Paths, cfg: &Config, args: &UsageArgs, secs: u64) -> Result
         if tick > 1 {
             cfg = Config::load(&paths.config_file)?;
         }
+        let shown = disclose(paths, &mut cfg, locked, |cfg| notices_due(cfg, args, paths))?;
         check_watch_interval(&cfg, args, secs)?;
         if screen.is_term() {
             screen.clear_screen()?;
+            // The clear erased the notices just shown on the same screen.
+            if console::Term::stderr().is_term() {
+                for text in shown.texts() {
+                    eprintln!("{text}");
+                }
+            }
         }
         println!(
             "{}",

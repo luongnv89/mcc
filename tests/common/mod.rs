@@ -770,6 +770,54 @@ pub fn seed_usage_cache_by(
     sb.write(&rel, &serde_json::to_string_pretty(&record).unwrap());
 }
 
+/// `mcc ARGS` (a `--watch`) run piped, with `envs` added, stopped after
+/// `ticks` refreshes 1.5 s apart: `between` runs once the first table is
+/// printed, as a command in another terminal would between two refreshes
+/// (#171). Returns (stdout, stderr) once mcc has exited 0.
+pub fn watch_changed_between(
+    sb: &Sandbox,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    ticks: u32,
+    between: impl FnOnce(),
+) -> (String, String) {
+    let mut child = sb
+        .command(mcc_bin())
+        .envs(envs.iter().copied())
+        .env("MCC_WATCH_TICKS", ticks.to_string())
+        .env("MCC_WATCH_SLEEP_MS", "1500")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut out = String::new();
+    loop {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "mcc ended before its first table:\n{out}");
+        out.push_str(&line);
+        if line.starts_with("# PROFILE") {
+            break;
+        }
+    }
+    between();
+    std::io::Read::read_to_string(&mut stdout, &mut out).unwrap();
+    let o = child.wait_with_output().unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert!(o.status.success(), "{:?}\n{out}\n{err}", o.status);
+    (out, err)
+}
+
+/// Writes `content` to `rel` at once (a temporary file renamed over it), so
+/// an mcc running meanwhile never reads it half-written.
+pub fn replace_file(sb: &Sandbox, rel: &str, content: &str) {
+    let tmp = sb.path(&format!("{rel}.tmp"));
+    std::fs::write(&tmp, content).unwrap();
+    std::fs::rename(&tmp, sb.path(rel)).unwrap();
+}
+
 /// default + `work` logged in (each with its own token), `lab` logged out,
 /// with the live usage lookup on.
 pub fn usage_sandbox() -> Sandbox {
