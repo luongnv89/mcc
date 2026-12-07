@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- `mcc usage --watch SECS` keeps the usage table on screen and redraws it every SECS seconds until Ctrl+C, which exits 0, so a terminal window can stay open on every account's usage. Each refresh reads every profile again, one added meanwhile included, as plain `mcc usage` does: from the statusline cache unless `[usage] live = true`. `mcc usage --all --watch SECS` looks every account up live at each refresh and prints its risk notice once. The interval is at least 5 seconds, and at least 60 when each refresh looks usage up live (`--all` or `[usage] live = true`; shorter is a usage error, exit 2), as the usage endpoint is rate-limited. On a terminal each refresh replaces the last one and the cursor is hidden while it runs; piped, the tables follow each other with no escape codes. `--watch` can't be combined with `--json`, `--json-v2` or `--remote`. ([#168](https://github.com/luongnv89/mcc/issues/168))
+
 ### Fixed
 
 - `mcc usage` no longer shows an account as still used up after `mcc usage --all` just showed it reset. When Anthropic lowers an account's usage inside a window (limits reset early, the same `resets_at`), the live lookup showed the new number but saved the old, higher one: since 0.15.0 its write merged with the usage cache (`~/.mcc/state/<alias>/usage.json`) and the usage export, where the higher number of a window wins for 10 minutes, and each `--all` in that time kept it there. A live lookup now replaces both files with what the server says. The status-line shim still merges its sessions' numbers as before.

@@ -1107,3 +1107,273 @@ fn usage_sort_rejects_an_unknown_order() {
         .stderr(predicate::str::contains("five-hour-reset"))
         .stderr(predicate::str::contains("weekly-reset"));
 }
+
+// ---- --watch (#168) ----------------------------------------------------------
+
+/// `mcc usage` with `args` against `stub`, stopped after `ticks` refreshes
+/// with no wait between them (the undocumented test knobs).
+fn watch(
+    sb: &common::Sandbox,
+    stub: &common::UsageStub,
+    ticks: u32,
+    args: &[&str],
+) -> assert_cmd::assert::Assert {
+    sb.mcc()
+        .env("MCC_USAGE_URL", &stub.url)
+        .env("MCC_WATCH_TICKS", ticks.to_string())
+        .env("MCC_WATCH_SLEEP_MS", "0")
+        .timeout(std::time::Duration::from_secs(60))
+        .args(args)
+        .assert()
+}
+
+fn stdout_text(a: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8(a.get_output().stdout.clone()).unwrap()
+}
+
+fn stderr_text(a: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8(a.get_output().stderr.clone()).unwrap()
+}
+
+/// How many tables `out` holds: one per refresh.
+fn tables(out: &str) -> usize {
+    out.lines().filter(|l| l.starts_with("# PROFILE")).count()
+}
+
+/// How many rows of profile `name` `out` holds, over all its tables.
+fn rows_of(out: &str, name: &str) -> usize {
+    out.lines()
+        .filter(|l| common::unnumbered(l).split_whitespace().next() == Some(name))
+        .count()
+}
+
+#[test]
+fn usage_watch_redraws_every_profile_at_each_refresh() {
+    let sb = cache_sandbox();
+    let stub = usage_stub();
+    let a = watch(&sb, &stub, 3, &["usage", "--watch", "5"]).success();
+    let out = stdout_text(&a);
+    // A table per refresh, each under a line saying how often, when, and
+    // how to stop.
+    assert_eq!(tables(&out), 3, "{out}");
+    let heading =
+        regex::Regex::new(r"(?m)^Every 5s · updated \d{2}:\d{2}:\d{2} · Ctrl\+C to quit$").unwrap();
+    assert_eq!(heading.find_iter(&out).count(), 3, "{out}");
+    // Every account in every table, not only the current one.
+    for name in ["default", "work", "lab"] {
+        assert_eq!(rows_of(&out, name), 3, "{name}\n{out}");
+    }
+    // Piped: no screen clearing, no cursor or color escapes.
+    assert!(!out.contains('\x1b'), "{out:?}");
+    // From the statusline cache, as plain `mcc usage`: no token, no request.
+    assert_no_token_lookup(&sb, &stub);
+}
+
+#[test]
+fn usage_watch_escapes_nothing_when_piped_even_with_colors_allowed() {
+    let sb = cache_sandbox();
+    let stub = usage_stub();
+    let a = sb
+        .mcc()
+        .env_remove("NO_COLOR")
+        .env("CLICOLOR_FORCE", "1")
+        .env("MCC_WATCH_TICKS", "2")
+        .env("MCC_WATCH_SLEEP_MS", "0")
+        .env("MCC_USAGE_URL", &stub.url)
+        .timeout(std::time::Duration::from_secs(60))
+        .args(["usage", "--watch", "5"])
+        .assert()
+        .success();
+    let out = stdout_text(&a);
+    assert_eq!(tables(&out), 2, "{out}");
+    assert!(!out.contains('\x1b'), "{out:?}");
+}
+
+#[test]
+fn usage_watch_refuses_an_interval_under_its_floor() {
+    let sb = cache_sandbox();
+    let stub = usage_stub();
+    // 4 is under the 5-second floor; 5 is the floor itself.
+    for secs in ["4", "0"] {
+        watch(&sb, &stub, 1, &["usage", "--watch", secs])
+            .code(2)
+            .stderr(predicate::str::contains("--watch"));
+    }
+    watch(&sb, &stub, 1, &["usage", "--watch", "5"]).success();
+    assert_no_token_lookup(&sb, &stub);
+}
+
+#[test]
+fn usage_watch_all_looks_every_account_up_live_at_each_refresh() {
+    let sb = cache_sandbox();
+    let stub = usage_stub();
+    // A live lookup needs 60 seconds between refreshes: 59 is refused
+    // before any token is read or sent.
+    let a = watch(&sb, &stub, 2, &["usage", "--all", "--watch", "59"]).code(2);
+    let err = stderr_text(&a);
+    assert!(
+        err.contains("--watch 59: a live usage lookup needs at least 60 seconds between refreshes"),
+        "{err}"
+    );
+    assert!(err.contains("drop --all"), "{err}");
+    assert!(!has_all_note(&err), "{err}");
+    assert_no_token_lookup(&sb, &stub);
+
+    let a = watch(&sb, &stub, 2, &["usage", "--all", "--watch", "60"]).success();
+    let (out, err) = (stdout_text(&a), stderr_text(&a));
+    assert_eq!(tables(&out), 2, "{out}");
+    // Each refresh looks up every account with a login (lab has none).
+    assert_eq!(
+        stub.tokens(),
+        [
+            "test-token-default",
+            "test-token-default",
+            "test-token-work",
+            "test-token-work"
+        ]
+    );
+    for name in ["default", "work", "lab"] {
+        assert_eq!(rows_of(&out, name), 2, "{name}\n{out}");
+    }
+    // The risk notice once, not at every refresh.
+    assert_eq!(err.lines().filter(|l| *l == ALL_NOTE).count(), 1, "{err}");
+}
+
+#[test]
+fn usage_watch_with_live_config_has_the_live_floor_too() {
+    // `[usage] live = true`: plain `mcc usage` looks usage up live.
+    let sb = usage_sandbox();
+    let stub = usage_stub();
+    let a = watch(&sb, &stub, 2, &["usage", "--watch", "59"]).code(2);
+    let err = stderr_text(&a);
+    assert!(err.contains("at least 60 seconds"), "{err}");
+    assert!(err.contains("mcc config set usage.live false"), "{err}");
+    assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+
+    let a = watch(&sb, &stub, 2, &["usage", "--watch", "60"]).success();
+    assert_eq!(tables(&stdout_text(&a)), 2);
+    assert_eq!(stub.tokens().len(), 4, "{:?}", stub.tokens());
+}
+
+#[test]
+fn usage_watch_shows_a_profile_added_between_refreshes() {
+    let sb = cache_sandbox();
+    // The first request of the first refresh adds a profile to the config,
+    // as `mcc add` in another terminal would; the next refresh shows it.
+    let config = sb.path(".mcc/config.toml");
+    let dir = sb.path(".mcc/profiles/extra");
+    let added = std::sync::atomic::AtomicBool::new(false);
+    let reset = common::rfc3339_in(3600);
+    let stub = common::UsageStub::start(move |_| {
+        if !added.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = std::fs::read_to_string(&config).unwrap();
+            cfg.push_str(&format!(
+                "\n[profiles.extra]\ndir = {:?}\nmode = \"fresh\"\ncreated_at = \"2026-01-01T00:00:00Z\"\n",
+                dir.display().to_string()
+            ));
+            std::fs::write(&config, cfg).unwrap();
+        }
+        (
+            200,
+            format!(
+                r#"{{"five_hour":{{"utilization":10,"resets_at":"{reset}"}},"seven_day":{{"utilization":20,"resets_at":"{reset}"}}}}"#
+            ),
+        )
+    });
+    let a = watch(&sb, &stub, 2, &["usage", "--all", "--watch", "60"]).success();
+    let out = stdout_text(&a);
+    assert_eq!(tables(&out), 2, "{out}");
+    let second = out.split("# PROFILE").nth(2).unwrap();
+    assert_eq!(rows_of(&out, "extra"), 1, "{out}");
+    assert_eq!(rows_of(second, "extra"), 1, "{out}");
+    assert_eq!(rows_of(&out, "work"), 2, "{out}");
+}
+
+#[test]
+fn usage_watch_cannot_be_combined_with_json_or_remote() {
+    let sb = cache_sandbox();
+    for flag in ["--json", "--json-v2", "--remote"] {
+        sb.mcc()
+            .env("MCC_WATCH_TICKS", "1")
+            .args(["usage", "--watch", "5", flag])
+            .timeout(std::time::Duration::from_secs(60))
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("--watch"));
+    }
+}
+
+#[test]
+fn usage_help_documents_watch() {
+    let sb = common::Sandbox::new();
+    let help = stdout_of(sb.mcc().args(["usage", "--help"]));
+    let words = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let help = words(&help);
+    for needle in [
+        "--watch <SECS>",
+        "mcc usage --watch 30",
+        "mcc usage --all --watch 300",
+        "(at least 5) until Ctrl+C, which exits 0",
+        "needs at least 60 seconds between refreshes",
+        "with --json, --json-v2 or --remote",
+    ] {
+        assert!(help.contains(needle), "missing {needle:?} in:\n{help}");
+    }
+}
+
+/// Ctrl+C while the watch waits for its next refresh ends it with exit 0,
+/// not as an interruption.
+#[test]
+fn usage_watch_exits_cleanly_on_ctrl_c() {
+    use std::io::BufRead;
+    let sb = cache_sandbox();
+    std::fs::create_dir_all(sb.path(".mcc/logs")).unwrap();
+    let mut child = sb
+        .command(common::mcc_bin())
+        .env("MCC_WATCH_SLEEP_MS", "600000")
+        .args(["usage", "--watch", "5"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (tx, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in out.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let wait = std::time::Duration::from_secs(20);
+    // The first table, header and three rows: the watch then waits.
+    let mut rows = None;
+    while rows != Some(3) {
+        let line = lines.recv_timeout(wait).unwrap_or_else(|_| {
+            // SAFETY: a plain signal to the child started above.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("no table");
+        });
+        rows = match rows {
+            None => line.starts_with("# PROFILE").then_some(0),
+            Some(n) => Some(n + 1),
+        };
+    }
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let (done, status) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait_with_output().unwrap());
+    });
+    let o = status.recv_timeout(wait).unwrap_or_else(|_| {
+        // SAFETY: as above.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        panic!("the watch did not stop on Ctrl+C");
+    });
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(0), "{err}");
+    assert!(!err.contains("interrupted"), "{err}");
+    let log = sb.read(".mcc/logs/mcc.log");
+    assert!(log.contains("mcc usage --watch stopped by Ctrl+C"), "{log}");
+    assert!(!log.contains("interrupted by Ctrl+C"), "{log}");
+}
