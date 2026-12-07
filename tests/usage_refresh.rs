@@ -581,3 +581,40 @@ fn ctrl_c_during_a_refresh_stops_the_others_and_still_shows_the_table() {
     // An interruption is not a failure to wait out.
     assert!(!sb.exists(".mcc/state/default/refresh-failed-at"));
 }
+
+/// #168: Ctrl+C during a refresh of `mcc usage --all --watch` reaches the
+/// `claude -p` child, then ends the watch the way Ctrl+C ends it anywhere:
+/// the table is shown and mcc exits 0, with no error.
+#[test]
+fn ctrl_c_during_a_refresh_ends_a_watch_cleanly() {
+    let sb = sandbox();
+    sb.seed_login(
+        ".claude",
+        "tok-old-default-c3",
+        now_ms() - HOUR_MS,
+        now_ms() + 20 * DAY_MS,
+    );
+    project_set(&sb, "work", &real_dir(&sb, "code/app"));
+    let stub = stub();
+    let o = run(sb
+        .mcc()
+        .env("MCC_USAGE_URL", &stub.url)
+        .env("FAKE_REFRESH_INTERRUPT", "1")
+        .env("MCC_WATCH_TICKS", "3")
+        .env("MCC_WATCH_SLEEP_MS", "0")
+        .timeout(std::time::Duration::from_secs(60))
+        .args(["usage", "--all", "--watch", "60"]));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!o.stderr.contains("✗"), "{}", o.stderr);
+    // The first refresh's table, and no other.
+    assert_eq!(
+        o.stdout
+            .lines()
+            .filter(|l| l.starts_with("# PROFILE"))
+            .count(),
+        1,
+        "{}",
+        o.stdout
+    );
+    assert_eq!(requests(&sb).len(), 1, "{}", o.stderr);
+}
