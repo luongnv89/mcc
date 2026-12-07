@@ -1356,6 +1356,20 @@ fn usage_watch_shows_the_live_notice_when_live_is_turned_on_meanwhile() {
 }
 
 #[test]
+fn usage_watch_on_first_run_shows_the_live_notice() {
+    // No setup yet: the first run's setup holds the config lock while the
+    // watch shows and records the live notice (#171).
+    let sb = common::Sandbox::new();
+    sb.seed_default();
+    sb.write(".mcc/config.toml", "[usage]\nlive = true\n");
+    let stub = usage_stub();
+    let a = watch(&sb, &stub, 1, &["usage", "--watch", "60"]).success();
+    let err = stderr_text(&a);
+    assert_eq!(err.matches("Live usage lookup is on (").count(), 1, "{err}");
+    assert!(sb.read(".mcc/config.toml").contains("live_disclosed_at"));
+}
+
+#[test]
 fn usage_watch_cannot_be_combined_with_json_or_remote() {
     let sb = cache_sandbox();
     for flag in ["--json", "--json-v2", "--remote"] {
