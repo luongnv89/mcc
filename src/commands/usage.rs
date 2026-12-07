@@ -454,8 +454,9 @@ pub(crate) fn disclose(
 /// terminal each refresh replaces the last one on screen; piped, they
 /// follow each other. --all's note is printed with the first table only.
 /// A one-time notice a refresh needs, with the config as it is then, is
-/// shown before its lookups, the first time as later (#171).
-pub fn watch(paths: &Paths, cfg: &Config, args: &UsageArgs, secs: u64) -> Result<()> {
+/// shown before its lookups, the first time as later (#171); `locked`: the
+/// caller holds the config lock (the first run's setup took it).
+pub fn watch(paths: &Paths, cfg: &Config, args: &UsageArgs, secs: u64, locked: bool) -> Result<()> {
     // Undocumented, for tests: stop after this many refreshes, and wait
     // this long between them instead.
     let ticks: Option<u64> = std::env::var("MCC_WATCH_TICKS")
@@ -472,7 +473,7 @@ pub fn watch(paths: &Paths, cfg: &Config, args: &UsageArgs, secs: u64) -> Result
         if tick > 1 {
             cfg = Config::load(&paths.config_file)?;
         }
-        let shown = disclose(paths, &mut cfg, false, |cfg| notices_due(cfg, args, paths))?;
+        let shown = disclose(paths, &mut cfg, locked, |cfg| notices_due(cfg, args, paths))?;
         check_watch_interval(&cfg, args, secs)?;
         if screen.is_term() {
             screen.clear_screen()?;

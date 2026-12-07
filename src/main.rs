@@ -311,7 +311,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Add(args) => commands::add::run(&paths, &mut cfg, &args),
         Command::List(args) => commands::list::run(&paths, &cfg, &args),
         Command::Usage(args) => match args.watch {
-            Some(secs) => commands::usage::watch(&paths, &cfg, &args, secs),
+            Some(secs) => commands::usage::watch(&paths, &cfg, &args, secs, _lock.is_some()),
             None => commands::usage::run(&paths, &cfg, &args),
         },
         Command::Login(args) => commands::login::run(&paths, &cfg, &args),
