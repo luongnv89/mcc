@@ -1327,6 +1327,33 @@ pub fn save_to_cache(
     }
 }
 
+/// When the last `mcc usage --all` of every account finished on this
+/// machine (#169), from [`Paths::usage_refreshed_file`]; `None` when there
+/// has been none, or the file can't be read.
+pub fn read_refreshed_at(paths: &Paths) -> Option<DateTime<Utc>> {
+    let bytes = std::fs::read(&paths.usage_refreshed_file).ok()?;
+    let v: Value = serde_json::from_slice(&bytes).ok()?;
+    let at = v.get("refreshed_at")?.as_str()?;
+    DateTime::parse_from_rfc3339(at)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+/// Record `at` as when the last `mcc usage --all` of every account
+/// finished (#169). Best effort, as [`save_to_cache`]: a failed write is
+/// logged, never an error.
+pub fn save_refreshed_at(paths: &Paths, at: DateTime<Utc>) {
+    let record = serde_json::json!({
+        "refreshed_at": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    });
+    if let Err(e) = crate::commands::statusline::write_json(&paths.usage_refreshed_file, &record) {
+        crate::log::write(
+            "WARN",
+            &format!("usage --all: when it finished was not saved: {e:#}"),
+        );
+    }
+}
+
 /// Where a point [`save_point`] saves came from, for its usage export
 /// (#152): another machine's numbers keep its time beside this machine's
 /// own ([`Usage::own_updated_at`]), so they are `remote`; this machine's

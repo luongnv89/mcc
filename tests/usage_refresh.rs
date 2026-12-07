@@ -541,8 +541,11 @@ fn json_stays_clean_while_refreshing() {
         let work = by_name(&arr, "work");
         assert_eq!(work["usage"]["status"], "ok", "{work}");
         assert_eq!(work["usage"]["five_hour"]["percent"], 33.0, "{work}");
+        // Bar the envelope's `refreshed_at` key (#169), a field and no
+        // refresh message.
+        let stdout = o.stdout.replace("\"refreshed_at\":", "");
         for text in ["refresh", "⚠", "Claude Code"] {
-            assert!(!o.stdout.contains(text), "{text} on stdout: {}", o.stdout);
+            assert!(!stdout.contains(text), "{text} on stdout: {}", o.stdout);
         }
         assert_no_token(&sb, &[&o]);
     }
@@ -580,6 +583,8 @@ fn ctrl_c_during_a_refresh_stops_the_others_and_still_shows_the_table() {
     );
     // An interruption is not a failure to wait out.
     assert!(!sb.exists(".mcc/state/default/refresh-failed-at"));
+    // Nor a finished --all (#169): nothing records when it ran.
+    assert!(!sb.exists(REFRESHED));
 }
 
 /// #168: Ctrl+C during a refresh of `mcc usage --all --watch` reaches the
@@ -617,4 +622,103 @@ fn ctrl_c_during_a_refresh_ends_a_watch_cleanly() {
         o.stdout
     );
     assert_eq!(requests(&sb).len(), 1, "{}", o.stderr);
+}
+
+/// Where `mcc usage --all` records when it last finished (#169).
+const REFRESHED: &str = ".mcc/usage-refreshed.json";
+
+/// An old `mcc usage --all`, as the file records it.
+const SEEDED_AT: &str = "2020-01-01T00:00:00Z";
+
+/// `mcc usage --json-v2` (plus `extra`) against `stub`, parsed; it must
+/// succeed.
+fn usage_v2(sb: &Sandbox, stub: &UsageStub, extra: &[&str]) -> serde_json::Value {
+    let o = run(sb
+        .mcc()
+        .env("MCC_USAGE_URL", &stub.url)
+        .env("FAKE_REFRESH_CREDS", refreshed("tok-new-work-b2"))
+        .args(["usage", "--json-v2"])
+        .args(extra));
+    assert_eq!(o.code, 0, "{extra:?}: {}", o.stderr);
+    json(o.stdout.as_bytes())
+}
+
+/// The envelope's `refreshed_at`, which must be there (null or a string).
+fn refreshed_at(v: &serde_json::Value) -> &serde_json::Value {
+    v.as_object()
+        .and_then(|o| o.get("refreshed_at"))
+        .unwrap_or_else(|| panic!("no refreshed_at: {v}"))
+}
+
+#[test]
+fn a_finished_usage_all_records_when_it_ran() {
+    // #169 AC1: null until a full --all; then when it finished, also when
+    // some lookups failed (default and lab get a 401 here), and shown by
+    // a later read of the cache.
+    let sb = sandbox();
+    project_set(&sb, "work", &real_dir(&sb, "code/app"));
+    let stub = stub();
+    assert_eq!(
+        refreshed_at(&usage_v2(&sb, &stub, &[])),
+        &serde_json::Value::Null
+    );
+    assert!(!sb.exists(REFRESHED));
+
+    // RFC 3339 to the second: compare with the second the run began in.
+    let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let o = usage_all(&sb, &stub, &refreshed("tok-new-work-b2"), &[]);
+    let after = chrono::Utc::now();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        row(&o.stdout, "lab").contains("unavailable"),
+        "{}",
+        o.stdout
+    );
+
+    let v = usage_v2(&sb, &stub, &[]);
+    let at = refreshed_at(&v).as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(at.ends_with('Z'), "{at}");
+    let t = chrono::DateTime::parse_from_rfc3339(at).unwrap();
+    assert!(before <= t && t <= after, "{at} not in {before}..{after}");
+    assert!(sb.read(REFRESHED).contains(at));
+
+    // --all --json-v2 shows the time it records itself.
+    let v = usage_v2(&sb, &stub, &["--all"]);
+    let again = refreshed_at(&v).as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(again >= at, "{again} before {at}");
+    assert!(sb.read(REFRESHED).contains(again));
+}
+
+#[test]
+fn only_a_usage_all_of_every_account_moves_refreshed_at() {
+    // #169 AC2, AC3: --only, one profile, another machine's request and
+    // MCC_NO_USAGE refresh some accounts or none: the time stays.
+    let sb = sandbox();
+    project_set(&sb, "work", &real_dir(&sb, "code/app"));
+    let seed = format!("{{\n  \"refreshed_at\": \"{SEEDED_AT}\"\n}}\n");
+    sb.write(REFRESHED, &seed);
+    let stub = stub();
+    for extra in [
+        &[][..],
+        &["--all", "--only", "work"][..],
+        &["--all", "--only", "default,work,lab"][..],
+        &["work"][..],
+        &["--all", "--machine-protocol"][..],
+    ] {
+        let v = usage_v2(&sb, &stub, extra);
+        assert_eq!(refreshed_at(&v), SEEDED_AT, "{extra:?}: {v}");
+        assert_eq!(sb.read(REFRESHED), seed, "{extra:?}");
+    }
+    let o = run(sb
+        .mcc()
+        .env("MCC_NO_USAGE", "1")
+        .args(["usage", "--all", "--json-v2"]));
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(refreshed_at(&json(o.stdout.as_bytes())), SEEDED_AT);
+    assert_eq!(sb.read(REFRESHED), seed);
+
+    // A full --all does move it.
+    let v = usage_v2(&sb, &stub, &["--all"]);
+    assert_ne!(refreshed_at(&v), SEEDED_AT, "{v}");
+    assert_ne!(sb.read(REFRESHED), seed);
 }

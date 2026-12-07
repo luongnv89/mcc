@@ -585,6 +585,25 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
         }
         mark_local_failures(paths, &mut entries);
     }
+    // When the last --all of every account finished (#169): this run's
+    // when it is one, and it ran to its end (some lookups may have failed:
+    // each row says so). `--only` and another machine's request (which
+    // names accounts with it) refresh only some accounts, so they leave it
+    // as it was; --all takes no profile.
+    let refreshed_at = if args.all
+        && args.only.is_none()
+        && !protocol
+        && !usage::disabled_by_env()
+        && !interrupted
+    {
+        let at = Utc::now();
+        usage::save_refreshed_at(paths, at);
+        Some(at)
+    } else if args.json_v2 {
+        usage::read_refreshed_at(paths)
+    } else {
+        None
+    };
     if !usage::disabled_by_env() {
         for e in &mut api_entries {
             e.usage = usage::api_key_usage(paths, &e.target(), live);
@@ -650,6 +669,8 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
         if protocol {
             extra.push(("protocol", serde_json::json!(machines::PROTOCOL)));
         }
+        let at = refreshed_at.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        extra.push(("refreshed_at", serde_json::json!(at)));
         if let Some(views) = &machines {
             // Only with machines: this machine's own last update, as
             // each of `machines[]` has its own.

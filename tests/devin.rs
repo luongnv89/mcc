@@ -222,7 +222,13 @@ fn json_v2_carries_the_devin_row_in_the_same_envelope() {
         let v2 = json(run(&sb, &stub, &[cmd, "--json-v2"]).0.as_bytes());
         let obj = v2.as_object().unwrap();
         let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["schema", "profiles"], "{cmd}: {v2}");
+        // `mcc usage` adds `refreshed_at` (#169).
+        let expected: &[&str] = if cmd == "usage" {
+            &["schema", "profiles", "refreshed_at"]
+        } else {
+            &["schema", "profiles"]
+        };
+        assert_eq!(keys, expected, "{cmd}: {v2}");
         assert_eq!(v2["schema"], 2);
         assert_eq!(v2["profiles"], bare, "{cmd}");
         let rows = bare.as_array().unwrap();
