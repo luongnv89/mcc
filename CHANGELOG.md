@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-07
+
+`mcc usage --watch SECS` keeps the usage table on screen and redraws it every SECS seconds until Ctrl+C, so a terminal window can stay open on every account's usage; with `--all` it looks every account up live at each refresh. `mcc usage --json-v2` gains a top-level `refreshed_at` that says when every account's usage was last looked up live, an additive key that schema 2 readers can ignore. A live lookup now replaces the cached usage instead of merging with it, so `mcc usage` no longer shows an account as still used up just after `mcc usage --all` showed it reset.
+
 ### Added
 
 - `mcc usage --watch SECS` keeps the usage table on screen and redraws it every SECS seconds until Ctrl+C, which exits 0, so a terminal window can stay open on every account's usage. Each refresh reads every profile again, one added meanwhile included, as plain `mcc usage` does: from the statusline cache unless `[usage] live = true`. `mcc usage --all --watch SECS` looks every account up live at each refresh and prints its risk notice once. The interval is at least 5 seconds, and at least 60 when each refresh looks usage up live (`--all` or `[usage] live = true`; shorter is a usage error, exit 2), as the usage endpoint is rate-limited. On a terminal each refresh replaces the last one and the cursor is hidden while it runs; piped, the tables follow each other with no escape codes. `--watch` can't be combined with `--json`, `--json-v2` or `--remote`. ([#168](https://github.com/luongnv89/mcc/issues/168))
@@ -14,7 +18,11 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 - `mcc usage --watch SECS` now shows the one-time live usage notice before its first live lookup when `[usage] live = true` is turned on while it runs (`mcc config set usage.live true` in another terminal), and records it in `live_disclosed_at`, as plain `mcc usage` does. The Devin notice does the same when Devin's login appears mid-watch. Before, the watch checked the notices only once, before its first refresh, so it could look accounts up live without ever showing them. On a terminal the notice is printed again after the screen is cleared, so it stays visible. ([#171](https://github.com/luongnv89/mcc/issues/171))
 
-- `mcc usage` no longer shows an account as still used up after `mcc usage --all` just showed it reset. When Anthropic lowers an account's usage inside a window (limits reset early, the same `resets_at`), the live lookup showed the new number but saved the old, higher one: since 0.15.0 its write merged with the usage cache (`~/.mcc/state/<alias>/usage.json`) and the usage export, where the higher number of a window wins for 10 minutes, and each `--all` in that time kept it there. A live lookup now replaces both files with what the server says. The status-line shim still merges its sessions' numbers as before.
+- `mcc usage` no longer shows an account as still used up after `mcc usage --all` just showed it reset. When Anthropic lowers an account's usage inside a window (limits reset early, the same `resets_at`), the live lookup showed the new number but saved the old, higher one: since 0.15.0 its write merged with the usage cache (`~/.mcc/state/<alias>/usage.json`) and the usage export, where the higher number of a window wins for 10 minutes, and each `--all` in that time kept it there. A live lookup now replaces both files with what the server says. The status-line shim still merges its sessions' numbers as before. ([#167](https://github.com/luongnv89/mcc/issues/167))
+
+### Security
+
+- `serde_json` is updated to 1.0.157, which fixes RUSTSEC-2026-0650 (parsing a `Value` from untrusted input could overflow the stack) and RUSTSEC-2026-0649 (deserializing a `RawValue` from a map skipped JSON validation).
 
 ## [0.16.0] - 2026-12-05
 
@@ -298,7 +306,8 @@ The first version of mcc.
 - Access tokens are kept in memory only, sent only to the usage endpoint for their own profile, and never printed, logged or written to disk. Expired tokens are never sent. ([#15](https://github.com/luongnv89/mcc/pull/15))
 - GitHub private vulnerability reporting is enabled, and `contact@luongnv.com` is listed as the security contact. ([#21](https://github.com/luongnv89/mcc/pull/21))
 
-[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/luongnv89/mcc/releases/tag/v0.17.0
 [0.16.0]: https://github.com/luongnv89/mcc/releases/tag/v0.16.0
 [0.15.0]: https://github.com/luongnv89/mcc/releases/tag/v0.15.0
 [0.14.0]: https://github.com/luongnv89/mcc/releases/tag/v0.14.0

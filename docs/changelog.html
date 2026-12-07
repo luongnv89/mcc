@@ -52,7 +52,32 @@
           <h2>Unreleased</h2>
           <span class="pill pill-muted">main</span>
         </div>
-        <p style="margin:0">Nothing yet beyond 0.16.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+        <p style="margin:0">Nothing yet beyond 0.17.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+      </article>
+
+      <article class="release" id="v0.17.0">
+        <div class="release-head">
+          <h2>0.17.0</h2>
+          <span class="pill pill-muted">2026-12-07</span>
+        </div>
+        <p>You can now keep every account's usage on screen: <code>mcc usage --watch SECS</code> redraws the table every few seconds until you press Ctrl+C. Apps and scripts that read <code>mcc usage --json-v2</code> can tell when every account's usage was last looked up live. And <code>mcc usage</code> no longer shows an account as still used up right after <code>mcc usage --all</code> showed its limit reset. <a href="https://github.com/luongnv89/mcc/releases/tag/v0.17.0">Release v0.17.0</a>.</p>
+
+        <h3>Added</h3>
+        <ul>
+          <li><code>mcc usage --watch SECS</code> keeps the usage table on screen and redraws it every SECS seconds until Ctrl+C, so a terminal window can stay open on every account's usage. Each refresh reads every profile again, as plain <code>mcc usage</code> does; with <code>--all</code> it looks every account up live at each refresh and prints the risk notice once. The interval is at least 5 seconds, and at least 60 when each refresh looks usage up live, as the usage endpoint is rate-limited. It can't be combined with <code>--json</code>, <code>--json-v2</code> or <code>--remote</code>. See <a href="docs.html#cmd-usage">mcc usage</a>.</li>
+          <li><code>mcc usage --json-v2</code> has a new top-level <code>refreshed_at</code>: when the last <code>mcc usage --all</code> of every account finished on this machine, or <code>null</code> when none has. Only a full <code>--all</code> moves it; the status line, <code>--all --only</code> and a run stopped with Ctrl+C leave it as it was. The key is additive, so schema 2 readers that don't know it are unaffected, and <code>--json</code> is unchanged. See <a href="docs.html#cmd-usage">mcc usage</a>.</li>
+        </ul>
+
+        <h3>Fixed</h3>
+        <ul>
+          <li><code>mcc usage</code> no longer shows an account as still used up after <code>mcc usage --all</code> just showed it reset. When Anthropic lowered an account's usage inside a window, the live lookup showed the new number but saved the old, higher one for up to 10 minutes. A live lookup now saves what the server says, in the usage cache and the usage export.</li>
+          <li>Turning on live usage lookups while <code>mcc usage --watch</code> runs (<code>mcc config set usage.live true</code> in another terminal) now shows the one-time live usage notice before the first live lookup, as plain <code>mcc usage</code> does. The Devin notice does the same when Devin's login appears mid-watch.</li>
+        </ul>
+
+        <h3>Security</h3>
+        <ul>
+          <li>mcc now uses <code>serde_json</code> 1.0.157, which fixes two JSON-parsing issues published on 2026-12-06 (RUSTSEC-2026-0650 and RUSTSEC-2026-0649).</li>
+        </ul>
       </article>
 
       <article class="release" id="v0.16.0">
