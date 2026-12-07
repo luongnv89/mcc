@@ -274,45 +274,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             commands::init::detect_and_save(&paths, &mut cfg, None)?;
         }
     }
-    if needs_live_disclosure(&command, &cfg)
-        || needs_devin_disclosure(&command, &cfg, &paths)
-        || needs_machines_disclosure(&command, &cfg)
-    {
-        // Recording the acknowledgement writes config.toml, so it takes the
-        // lock like any other write (only for this, when the command doesn't
-        // hold it already) and re-reads the config under it.
-        let _ack_lock = match lock {
-            Some(_) => None,
-            None => {
-                let l = config::lock(&paths)?;
-                cfg = config::Config::load(&paths.config_file)?;
-                Some(l)
-            }
-        };
-        let now = || chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let mut shown = false;
-        if needs_live_disclosure(&command, &cfg) {
-            eprintln!("{}", usage::LIVE_DISCLOSURE);
-            cfg.usage.live_disclosed_at = Some(now());
-            log::write("INFO", "live usage lookup disclosure shown");
-            shown = true;
-        }
-        if needs_devin_disclosure(&command, &cfg, &paths) {
-            eprintln!("{}", usage::DEVIN_LIVE_DISCLOSURE);
-            cfg.usage.devin_disclosed_at = Some(now());
-            log::write("INFO", "Devin live usage lookup disclosure shown");
-            shown = true;
-        }
-        if needs_machines_disclosure(&command, &cfg) {
-            eprintln!("{}", commands::usage::MACHINES_DISCLOSURE);
-            cfg.usage.machines_disclosed_at = Some(now());
-            log::write("INFO", "other machines disclosure shown");
-            shown = true;
-        }
-        if shown {
-            cfg.save(&paths.config_file)?;
-        }
-    }
+    // Recording an acknowledgement writes config.toml, under the lock the
+    // command holds, else under one taken for that write alone.
+    commands::usage::disclose(&paths, &mut cfg, lock.is_some(), |cfg| {
+        notices_due(&command, cfg, &paths)
+    })?;
     if cfg.default_profile.is_some() && !matches!(command, Command::Default(_)) {
         // An older mcc's `mcc default PROFILE` pointer: retired once, under
         // the lock (taken for this alone when the command doesn't hold it),
@@ -377,59 +343,32 @@ fn run(cli: Cli) -> anyhow::Result<()> {
     }
 }
 
-/// Whether this command is about to look usage up live for the first time:
-/// `[usage] live = true` without `live_disclosed_at`, and the command reads
-/// usage (`mcc list` without `--no-usage`, `mcc usage`, `mcc run` without
-/// `--profile`) with `MCC_NO_USAGE` unset.
-fn needs_live_disclosure(command: &Command, cfg: &config::Config) -> bool {
-    let reads_usage = match command {
-        Command::List(args) => !args.no_usage,
-        // Another machine reading this one: the cache, unless it asked for
-        // --all, which has its note (printed there, not here).
-        Command::Usage(args) if args.machine_protocol => false,
-        // `mcc usage devin` looks up Devin alone (its own note).
-        Command::Usage(args) => {
-            args.profile.as_deref() != Some(devin::NAME) || cfg.profiles.contains_key(devin::NAME)
-        }
-        Command::Run(args) => args.profile.is_none(),
-        // Reads the login's timestamps, never usage.
-        Command::Login(_) => false,
-        _ => false,
-    };
-    reads_usage
-        && cfg.usage.live
-        && cfg.usage.live_disclosed_at.is_none()
-        && !usage::disabled_by_env()
-}
-
-/// Whether this command is about to look Devin's usage up live for the first
-/// time (#124): `[usage] live = true` without `devin_disclosed_at`, Devin set
-/// up here (its CLI's login file exists), and the command shows Devin's
-/// usage (`mcc list` without `--no-usage`, `mcc usage` for every profile or
-/// for `devin`) with `MCC_NO_USAGE` unset.
-fn needs_devin_disclosure(command: &Command, cfg: &config::Config, paths: &paths::Paths) -> bool {
-    let reads_devin = match command {
-        Command::List(args) => !args.no_usage,
-        Command::Usage(args) if args.machine_protocol => false,
-        Command::Usage(args) => match args.profile.as_deref() {
-            None => true,
-            Some(name) => name == devin::NAME && !cfg.profiles.contains_key(name),
+/// The one-time notices this command is about to need: the live usage
+/// one where it reads usage (`mcc list` without `--no-usage`, `mcc usage`,
+/// `mcc run` without `--profile`), Devin's where it shows Devin's usage,
+/// and the other machines' where `mcc usage` reads them. `mcc usage
+/// --watch` shows them itself, at each refresh (#171).
+fn notices_due(
+    command: &Command,
+    cfg: &config::Config,
+    paths: &paths::Paths,
+) -> commands::usage::Notices {
+    use commands::usage::{Notices, devin_disclosure_due, live_disclosure_due};
+    match command {
+        Command::Usage(args) if args.watch.is_some() => Notices::default(),
+        Command::Usage(args) => commands::usage::notices_due(cfg, args, paths),
+        Command::List(args) if !args.no_usage => Notices {
+            live: live_disclosure_due(cfg),
+            devin: devin_disclosure_due(cfg, paths),
+            machines: false,
         },
-        _ => false,
-    };
-    reads_devin
-        && cfg.usage.live
-        && cfg.usage.devin_disclosed_at.is_none()
-        && !usage::disabled_by_env()
-        && devin::detected(paths)
-}
-
-/// Whether this command is about to read the other machines set up under
-/// `[machines]` for the first time (#130): `mcc usage` as it reads them,
-/// without `machines_disclosed_at`.
-fn needs_machines_disclosure(command: &Command, cfg: &config::Config) -> bool {
-    matches!(command, Command::Usage(args) if commands::usage::fans_out(cfg, args))
-        && cfg.usage.machines_disclosed_at.is_none()
+        Command::Run(args) if args.profile.is_none() => Notices {
+            live: live_disclosure_due(cfg),
+            ..Notices::default()
+        },
+        // `mcc login` reads the login's timestamps, never usage.
+        _ => Notices::default(),
+    }
 }
 
 /// Commands that may write ~/.mcc/config.toml, and so take its lock.
