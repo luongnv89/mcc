@@ -21,11 +21,17 @@ fn out(sb: &Sandbox, args: &[&str]) -> serde_json::Value {
 /// The envelope has exactly `schema` (first) and `key`, whose value is the
 /// bare `--json` array.
 fn assert_envelope(raw: &str, key: &str, bare: &serde_json::Value) {
+    assert_envelope_with(raw, key, bare, &[]);
+}
+
+/// [`assert_envelope`], with the keys `after` following `key`, in order.
+fn assert_envelope_with(raw: &str, key: &str, bare: &serde_json::Value, after: &[&str]) {
     let v = json(raw.as_bytes());
     let obj = v
         .as_object()
         .unwrap_or_else(|| panic!("not an object: {raw}"));
-    assert_eq!(obj.len(), 2, "{raw}");
+    let keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    assert_eq!(keys, [&["schema", key], after].concat(), "{raw}");
     assert_eq!(v["schema"], 2, "{raw}");
     assert_eq!(&v[key], bare, "{raw}");
     assert!(
@@ -66,7 +72,7 @@ fn usage_json_v2_wraps_the_same_profiles() {
                 .env("MCC_NO_USAGE", "1")
                 .args([args, &["--json-v2"]].concat()),
         );
-        assert_envelope(&raw, "profiles", &bare);
+        assert_envelope_with(&raw, "profiles", &bare, &["refreshed_at"]);
     }
 }
 
@@ -180,7 +186,12 @@ fn usage_json_only_gains_the_login_fields() {
             .env("MCC_NO_USAGE", "1")
             .args(["usage", "--json-v2"]),
     );
-    assert_envelope(&raw, "profiles", &bare);
+    // #169: `refreshed_at` follows, null before any `mcc usage --all`.
+    assert_envelope_with(&raw, "profiles", &bare, &["refreshed_at"]);
+    assert_eq!(
+        json(raw.as_bytes())["refreshed_at"],
+        serde_json::Value::Null
+    );
 }
 
 #[test]
@@ -192,7 +203,7 @@ fn usage_json_v2_gains_machines_only_when_they_are_set_up() {
     let keys =
         |v: &serde_json::Value| -> Vec<String> { v.as_object().unwrap().keys().cloned().collect() };
     let v = json(stdout_of(sb.mcc().args(["usage", "--json-v2"])).as_bytes());
-    assert_eq!(keys(&v), ["schema", "profiles"]);
+    assert_eq!(keys(&v), ["schema", "profiles", "refreshed_at"]);
     let row_keys = keys(&v["profiles"][0]);
     assert!(!row_keys.contains(&"account_id".to_string()), "{v}");
 
@@ -200,9 +211,18 @@ fn usage_json_v2_gains_machines_only_when_they_are_set_up() {
     lab.seed_default();
     sb.add_machine("lab", "lab-host", Some(&lab), None);
     let v = json(stdout_of(sb.mcc().args(["usage", "--json-v2"])).as_bytes());
-    assert_eq!(keys(&v), ["schema", "profiles"]);
+    assert_eq!(keys(&v), ["schema", "profiles", "refreshed_at"]);
     let v = json(stdout_of(sb.mcc().args(["usage", "--json-v2", "--remote"])).as_bytes());
-    assert_eq!(keys(&v), ["schema", "profiles", "updated_at", "machines"]);
+    assert_eq!(
+        keys(&v),
+        [
+            "schema",
+            "profiles",
+            "refreshed_at",
+            "updated_at",
+            "machines"
+        ]
+    );
     let default = &v["profiles"][0];
     assert_eq!(default["name"], "default");
     assert_eq!(

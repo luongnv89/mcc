@@ -225,6 +225,30 @@ fn shim_caches_rate_limits_and_chains_the_original() {
 }
 
 #[test]
+fn shim_leaves_when_usage_all_last_ran_alone() {
+    // #169: the shim writes a profile's usage cache, never the time the
+    // last `mcc usage --all` finished.
+    let sb = sandbox();
+    install(&sb, &[]);
+    let seed = "{\n  \"refreshed_at\": \"2020-01-01T00:00:00Z\"\n}\n";
+    sb.write(".mcc/usage-refreshed.json", seed);
+    render(&sb, ".claude/settings.json", None, STATUS);
+    assert!(sb.exists(".mcc/state/default/usage.json"));
+    assert_eq!(sb.read(".mcc/usage-refreshed.json"), seed);
+    let v = json(
+        sb.mcc()
+            .env("MCC_NO_USAGE", "1")
+            .args(["usage", "--json-v2"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .as_slice(),
+    );
+    assert_eq!(v["refreshed_at"], "2020-01-01T00:00:00Z");
+}
+
+#[test]
 fn shim_without_rate_limits_keeps_the_last_cache() {
     let sb = sandbox();
     install(&sb, &[]);

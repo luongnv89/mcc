@@ -193,7 +193,16 @@ fn json_v2_adds_each_machine_with_its_own_update_time() {
 
     let v = v2(&local, &stub, &[]);
     let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["schema", "profiles", "updated_at", "machines"]);
+    assert_eq!(
+        keys,
+        [
+            "schema",
+            "profiles",
+            "refreshed_at",
+            "updated_at",
+            "machines"
+        ]
+    );
     // Nothing cached here: this machine has no update time of its own.
     assert_eq!(v["updated_at"], serde_json::Value::Null);
     let m = machine_of(&v, "lab");
@@ -274,6 +283,12 @@ fn all_refreshes_every_machine() {
     // What the other machines looked up is in their own caches now.
     assert!(lab.exists(".mcc/state/default/usage.json"));
     assert!(box_.exists(".mcc/state/work/usage.json"));
+    // #169: a finished --all --remote records when it ran here, and shows
+    // it; the other machines' --only lookups record nothing there.
+    let at = v["refreshed_at"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert!(local.read(".mcc/usage-refreshed.json").contains(at));
+    assert!(!lab.exists(".mcc/usage-refreshed.json"));
+    assert!(!box_.exists(".mcc/usage-refreshed.json"));
 }
 
 #[test]
@@ -720,7 +735,8 @@ fn without_machines_ssh_never_runs_and_nothing_changes() {
     let stub = usage_stub();
     let v = json(run(&sb, &stub, &["usage", "--json-v2"]).as_bytes());
     let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["schema", "profiles"]);
+    // #169 added `refreshed_at`.
+    assert_eq!(keys, ["schema", "profiles", "refreshed_at"]);
     for row in rows(&v) {
         assert!(
             row.get("account_id").is_none() && row.get("also_on").is_none(),
