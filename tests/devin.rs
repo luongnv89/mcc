@@ -395,6 +395,55 @@ fn live_usage_looks_devin_up_after_a_one_time_note() {
 }
 
 #[test]
+fn usage_watch_shows_the_devin_notice_when_devin_is_set_up_meanwhile() {
+    // Live on and its Claude notice shown, but no Devin yet: `devin auth
+    // login` in another terminal before the second refresh (#171).
+    let sb = Sandbox::new();
+    sb.seed_default();
+    sb.mcc().arg("init").assert().success();
+    enable_live_usage(&sb);
+    let config = sb.path(".mcc/config.toml");
+    // For each request: whether the notice was recorded before it was sent.
+    let disclosed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&disclosed);
+    let stub = devin_stub_except(move |_| {
+        let cfg = std::fs::read_to_string(&config).unwrap();
+        seen.lock()
+            .unwrap()
+            .push(cfg.contains("devin_disclosed_at"));
+        None
+    });
+    let base = stub.devin_base();
+    let (out, err) = common::watch_changed_between(
+        &sb,
+        &["usage", "--watch", "60"],
+        &[("MCC_DEVIN_API_URL", &base)],
+        3,
+        || {
+            assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+            sb.seed_devin_login(DEVIN_TOKEN);
+        },
+    );
+    // Devin is looked up live at the next two refreshes...
+    let rows = out
+        .lines()
+        .filter(|l| common::unnumbered(l).starts_with("devin"))
+        .count();
+    assert_eq!(rows, 2, "{out}");
+    let seen = disclosed.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "{out}");
+    // ...each time after its notice was shown and recorded, shown once.
+    assert!(seen.iter().all(|d| *d), "{seen:?}");
+    assert_eq!(
+        err.matches("Live usage lookup is on for Devin too").count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("Live usage lookup is on ("), "{err}");
+    assert!(sb.read(".mcc/config.toml").contains("devin_disclosed_at"));
+}
+
+#[test]
 fn mcc_no_usage_never_reads_or_sends_the_devin_login() {
     let sb = devin_sandbox();
     enable_live_usage(&sb);

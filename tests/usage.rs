@@ -1250,9 +1250,15 @@ fn usage_watch_with_live_config_has_the_live_floor_too() {
     assert!(err.contains("mcc config set usage.live false"), "{err}");
     assert!(stub.requests().is_empty(), "{:?}", stub.requests());
 
+    let cfg = sb.read(".mcc/config.toml");
     let a = watch(&sb, &stub, 2, &["usage", "--watch", "60"]).success();
     assert_eq!(tables(&stdout_text(&a)), 2);
     assert_eq!(stub.tokens().len(), 4, "{:?}", stub.tokens());
+    // The notice was shown before (#171): a reload shows it again nowhere,
+    // and writes nothing.
+    let err = stderr_text(&a);
+    assert!(!err.contains("Live usage lookup"), "{err}");
+    assert_eq!(sb.read(".mcc/config.toml"), cfg);
 }
 
 #[test]
@@ -1288,6 +1294,65 @@ fn usage_watch_shows_a_profile_added_between_refreshes() {
     assert_eq!(rows_of(&out, "extra"), 1, "{out}");
     assert_eq!(rows_of(second, "extra"), 1, "{out}");
     assert_eq!(rows_of(&out, "work"), 2, "{out}");
+}
+
+#[test]
+fn usage_watch_shows_the_live_notice_when_live_is_turned_on_meanwhile() {
+    // [usage] live off when the watch starts; `mcc config set usage.live
+    // true` in another terminal before the second refresh (#171).
+    let sb = cache_sandbox();
+    let config = sb.path(".mcc/config.toml");
+    // For each request: whether the notice was recorded before it was sent.
+    let disclosed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&disclosed);
+    let reset = common::rfc3339_in(3600);
+    let stub = common::UsageStub::start(move |_| {
+        let cfg = std::fs::read_to_string(&config).unwrap();
+        seen.lock().unwrap().push(cfg.contains("live_disclosed_at"));
+        (
+            200,
+            format!(
+                r#"{{"five_hour":{{"utilization":10,"resets_at":"{reset}"}},"seven_day":{{"utilization":20,"resets_at":"{reset}"}}}}"#
+            ),
+        )
+    });
+    let (out, err) = common::watch_changed_between(
+        &sb,
+        &["usage", "--watch", "60"],
+        &[("MCC_USAGE_URL", &stub.url)],
+        3,
+        || {
+            // The first refresh read the statusline cache only.
+            assert!(stub.requests().is_empty(), "{:?}", stub.requests());
+            let cfg = sb.read(".mcc/config.toml");
+            assert!(!cfg.contains("live"), "{cfg}");
+            common::replace_file(
+                &sb,
+                ".mcc/config.toml",
+                &cfg.replacen("[usage]\n", "[usage]\nlive = true\n", 1),
+            );
+        },
+    );
+    assert_eq!(tables(&out), 3, "{out}");
+    // The next two refreshes look every account with a login up live...
+    assert_eq!(
+        stub.tokens(),
+        [
+            "test-token-default",
+            "test-token-default",
+            "test-token-work",
+            "test-token-work"
+        ]
+    );
+    // ...each after the notice was shown and recorded, and it was shown once.
+    assert_eq!(*disclosed.lock().unwrap(), [true; 4]);
+    assert_eq!(err.matches("Live usage lookup is on (").count(), 1, "{err}");
+    let cfg = sb.read(".mcc/config.toml");
+    assert_match(
+        r#"(?m)^live_disclosed_at = "\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"$"#,
+        &cfg,
+    );
+    assert!(cfg.contains("live = true"), "{cfg}");
 }
 
 #[test]
