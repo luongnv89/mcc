@@ -18,6 +18,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::time::Duration;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -27,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::UsageArgs;
 use crate::config::{AuthKind, Config, LOCAL_MACHINE};
 use crate::devin;
-use crate::error::{CliError, EXIT_INTERRUPTED};
+use crate::error::{self, CliError, EXIT_INTERRUPTED};
 use crate::machines::{self, MachineError};
 use crate::metrics::{self, Provider};
 use crate::paths::Paths;
@@ -50,6 +52,17 @@ pub const USAGE_ALL_MACHINES_NOTE: &str = crate::cli::usage_all_machines_note!()
 /// Printed on stderr the first time `mcc usage` reads other machines
 /// (#130); `[usage] machines_disclosed_at` records that it was.
 pub const MACHINES_DISCLOSURE: &str = crate::cli::machines_disclosure!();
+
+/// The fewest seconds `mcc usage --watch` waits between refreshes (#168).
+pub const WATCH_MIN_SECS: u64 = crate::cli::watch_min_secs!();
+
+/// The fewest seconds between refreshes that look usage up live: the usage
+/// endpoint is rate-limited.
+pub const WATCH_LIVE_MIN_SECS: u64 = crate::cli::watch_live_min_secs!();
+
+/// True while `mcc usage --watch` runs: Ctrl+C then ends it with exit 0,
+/// as the way to stop it, rather than as an interruption.
+pub static WATCHING: AtomicBool = AtomicBool::new(false);
 
 /// How the table is laid out: the bar width of the usage cells (0 = no bar),
 /// whether the absolute reset time follows the relative one, and whether
@@ -324,6 +337,116 @@ impl Entry {
 }
 
 pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
+    show(paths, cfg, args, true)
+}
+
+/// `mcc usage --watch SECS` (#168): the table, redrawn every `secs` seconds
+/// with the config read again each time (a profile added meanwhile shows),
+/// until Ctrl+C, which exits 0 (see `main::install_ctrlc_handler`). On a
+/// terminal each refresh replaces the last one on screen; piped, they
+/// follow each other. --all's note is printed with the first table only.
+pub fn watch(paths: &Paths, cfg: &Config, args: &UsageArgs, secs: u64) -> Result<()> {
+    // Undocumented, for tests: stop after this many refreshes, and wait
+    // this long between them instead.
+    let ticks: Option<u64> = std::env::var("MCC_WATCH_TICKS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    let pause = std::env::var("MCC_WATCH_SLEEP_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(secs), Duration::from_millis);
+    let screen = console::Term::stdout();
+    let _watching = Watching::start(screen.is_term());
+    let mut cfg = cfg.clone();
+    for tick in 1.. {
+        if tick > 1 {
+            cfg = Config::load(&paths.config_file)?;
+        }
+        check_watch_interval(&cfg, args, secs)?;
+        if screen.is_term() {
+            screen.clear_screen()?;
+        }
+        println!(
+            "{}",
+            style(format!(
+                "Every {secs}s · updated {} · Ctrl+C to quit",
+                chrono::Local::now().format("%H:%M:%S")
+            ))
+            .dim()
+        );
+        if let Err(e) = show(paths, &cfg, args, tick == 1) {
+            // Ctrl+C reached a `claude -p` refresh (the handler left it to
+            // the child): the table is shown, and the watch ends as Ctrl+C
+            // ends it anywhere else.
+            if error::classify(&e).0 == EXIT_INTERRUPTED {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        if ticks.is_some_and(|n| tick >= n) {
+            break;
+        }
+        std::thread::sleep(pause);
+    }
+    Ok(())
+}
+
+/// Refuses a `--watch` interval below [`WATCH_LIVE_MIN_SECS`] when each
+/// refresh looks usage up live: the usage endpoint is rate-limited.
+fn check_watch_interval(cfg: &Config, args: &UsageArgs, secs: u64) -> Result<()> {
+    if secs >= WATCH_LIVE_MIN_SECS || !looks_up_live(cfg, args) {
+        return Ok(());
+    }
+    let how = if args.all {
+        "or drop --all to watch the statusline cache"
+    } else {
+        "or run `mcc config set usage.live false` to watch the statusline cache"
+    };
+    Err(CliError::usage(format!(
+        "--watch {secs}: a live usage lookup needs at least {WATCH_LIVE_MIN_SECS} seconds between refreshes"
+    ))
+    .hint(format!(
+        "use --watch {WATCH_LIVE_MIN_SECS} or more (the usage endpoint is rate-limited), {how}"
+    ))
+    .into())
+}
+
+/// Whether `mcc usage` looks usage up live with each profile's login:
+/// `--all`, else `[usage] live`. Another machine reading this one gets the
+/// cache unless it asks for --all, whatever `[usage] live` says here
+/// (#130): its read never looks an account up live by accident.
+fn looks_up_live(cfg: &Config, args: &UsageArgs) -> bool {
+    args.all || (cfg.usage.live && !args.machine_protocol)
+}
+
+/// Marks `mcc usage --watch` as running, with the cursor hidden while it
+/// redraws on a terminal; both are undone when it ends, however it ends.
+/// The cursor is hidden and shown on stderr, as the Ctrl+C handler shows
+/// it, so only when stderr is a terminal too.
+struct Watching {
+    cursor: Option<console::Term>,
+}
+
+impl Watching {
+    fn start(redraws: bool) -> Self {
+        WATCHING.store(true, AtomicOrdering::SeqCst);
+        let term = console::Term::stderr();
+        let cursor = (redraws && term.is_term() && term.hide_cursor().is_ok()).then_some(term);
+        Self { cursor }
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        if let Some(term) = &self.cursor {
+            let _ = term.show_cursor();
+        }
+        WATCHING.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
+/// One `mcc usage` table (or JSON), with --all's note when `all_note`.
+fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result<()> {
     let default = || {
         Entry::new(
             "default",
@@ -415,10 +538,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
     // Ctrl+C while Claude Code refreshed a token: the table is still shown,
     // then mcc exits 130.
     let mut interrupted = false;
-    // Another machine reading this one gets the cache unless it asks for
-    // --all, whatever `[usage] live` says here (#130): its read never
-    // looks an account up live by accident.
-    let live = args.all || (cfg.usage.live && !protocol);
+    let live = looks_up_live(cfg, args);
     let allow_keychain = live && !usage::disabled_by_env();
 
     let mut machines: Option<Vec<MachineView>> = None;
@@ -436,7 +556,7 @@ pub fn run(paths: &Paths, cfg: &Config, args: &UsageArgs) -> Result<()> {
     } else {
         // `--all`: every account looked up live for this run only, the
         // default included, whatever `[usage] live` says.
-        if args.all {
+        if args.all && all_note {
             eprintln!("{USAGE_ALL_NOTE}");
             if with_devin {
                 eprintln!("{USAGE_ALL_DEVIN_NOTE}");

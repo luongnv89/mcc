@@ -344,7 +344,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Init(args) => commands::init::run(&paths, &mut cfg, &args),
         Command::Add(args) => commands::add::run(&paths, &mut cfg, &args),
         Command::List(args) => commands::list::run(&paths, &cfg, &args),
-        Command::Usage(args) => commands::usage::run(&paths, &cfg, &args),
+        Command::Usage(args) => match args.watch {
+            Some(secs) => commands::usage::watch(&paths, &cfg, &args, secs),
+            None => commands::usage::run(&paths, &cfg, &args),
+        },
         Command::Login(args) => commands::login::run(&paths, &cfg, &args),
         Command::Delete(args) => commands::delete::run(&paths, &mut cfg, &args),
         Command::Sync(args) => commands::sync::run(&paths, &mut cfg, &args),
@@ -570,16 +573,47 @@ fn remote_task_words(args: &[String]) -> Vec<bool> {
     task
 }
 
+/// What Ctrl+C does.
+#[derive(Debug, PartialEq, Eq)]
+enum CtrlC {
+    /// Left to the child that owns the terminal; only recorded.
+    Child,
+    /// Ends `mcc usage --watch`, its way to stop: exit 0.
+    StopWatch,
+    /// Exit 130.
+    Interrupt,
+}
+
 /// Ctrl+C exits with 130, except while `claude auth login` owns the terminal
-/// (the child handles it, and mcc then rolls back what it created).
+/// (the child handles it, and mcc then rolls back what it created), and in
+/// `mcc usage --watch` (#168), which it ends with 0.
+fn ctrlc_action(child_running: bool, watching: bool) -> CtrlC {
+    if child_running {
+        CtrlC::Child
+    } else if watching {
+        CtrlC::StopWatch
+    } else {
+        CtrlC::Interrupt
+    }
+}
+
 fn install_ctrlc_handler() {
     let _ = ctrlc::set_handler(|| {
-        if claude::CHILD_RUNNING.load(Ordering::SeqCst) {
+        let action = ctrlc_action(
+            claude::CHILD_RUNNING.load(Ordering::SeqCst),
+            commands::usage::WATCHING.load(Ordering::SeqCst),
+        );
+        if action == CtrlC::Child {
             claude::INTERRUPTED.store(true, Ordering::SeqCst);
             return;
         }
         let term = console::Term::stderr();
         let _ = term.show_cursor();
+        if action == CtrlC::StopWatch {
+            log::write("INFO", "mcc usage --watch stopped by Ctrl+C");
+            eprintln!();
+            std::process::exit(0);
+        }
         log::write("WARN", "interrupted by Ctrl+C");
         eprintln!("\n✗ interrupted");
         std::process::exit(error::EXIT_INTERRUPTED);
@@ -588,7 +622,18 @@ fn install_ctrlc_handler() {
 
 #[cfg(test)]
 mod tests {
-    use super::redact_args;
+    use super::{CtrlC, ctrlc_action, redact_args};
+
+    /// #168: Ctrl+C ends `mcc usage --watch` with exit 0, unless a child
+    /// owns the terminal (a `claude -p` refresh), which it is left to;
+    /// anywhere else it is an interruption.
+    #[test]
+    fn ctrl_c_stops_a_watch_cleanly_and_leaves_a_child_its_own() {
+        assert_eq!(ctrlc_action(false, true), CtrlC::StopWatch);
+        assert_eq!(ctrlc_action(true, true), CtrlC::Child);
+        assert_eq!(ctrlc_action(true, false), CtrlC::Child);
+        assert_eq!(ctrlc_action(false, false), CtrlC::Interrupt);
+    }
 
     fn redact(args: &[&str]) -> Vec<String> {
         redact_args(args.iter().map(|a| a.to_string()))

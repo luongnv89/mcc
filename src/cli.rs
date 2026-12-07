@@ -75,6 +75,25 @@ macro_rules! machines_disclosure {
 }
 pub(crate) use machines_disclosure;
 
+/// The fewest seconds `mcc usage --watch` waits between refreshes (#168).
+/// A macro so the help text below can name it.
+macro_rules! watch_min_secs {
+    () => {
+        5
+    };
+}
+pub(crate) use watch_min_secs;
+
+/// The fewest seconds `mcc usage --watch` waits between refreshes that look
+/// usage up live (`--all`, or `[usage] live = true`): the usage endpoint is
+/// rate-limited. A macro so the help text below can name it.
+macro_rules! watch_live_min_secs {
+    () => {
+        60
+    };
+}
+pub(crate) use watch_live_min_secs;
+
 /// Printed on stderr by every `mcc remote` run (#142). A macro so the
 /// help text below can include it verbatim.
 macro_rules! remote_disclosure {
@@ -191,6 +210,8 @@ pub enum Command {
         "  mcc usage --all --only work   Look up only `work` live (and refresh it)\n",
         "  mcc usage --json | jq '.[] | {name, weekly: .usage.weekly.percent}'\n",
         "  mcc usage --json-v2 | jq '.profiles[].name'   Versioned: {\"schema\": 2, \"profiles\": [...]}\n",
+        "  mcc usage --watch 30          Redraw every 30 seconds until Ctrl+C\n",
+        "  mcc usage --all --watch 300   Look every account up live every 5 minutes\n",
         "\n",
         "One table row per profile: for the 5-hour and weekly windows, a bar of the\n",
         "limit used with its percent, then the time until it resets (and the reset\n",
@@ -242,6 +263,18 @@ pub enum Command {
         "\n",
         usage_all_note!(),
         "\n\n",
+        "--watch SECS keeps the table on screen and redraws it every SECS seconds\n",
+        "(at least ", watch_min_secs!(), ") until Ctrl+C, which exits 0. Each refresh reads every profile\n",
+        "again, one added meanwhile included, as plain `mcc usage` does: from the\n",
+        "statusline cache (unless `[usage] live = true`), so an account not in use\n",
+        "keeps its last numbers. For live numbers, `--watch --all` looks every\n",
+        "account up live at each refresh (the note above is printed once), and\n",
+        "may refresh an expired token with a `claude -p` session each time, which\n",
+        "uses a little quota. A live lookup (--all, or `[usage] live = true`) needs\n",
+        "at least ", watch_live_min_secs!(), " seconds between refreshes: the usage endpoint is\n",
+        "rate-limited. --watch can't be combined with --json, --json-v2 or\n",
+        "--remote (SSH is too slow to repeat).\n",
+        "\n",
         "Devin: when the Devin CLI is signed in (its credentials.toml exists in\n",
         "$XDG_DATA_HOME/devin, else ~/.local/share/devin), a Devin block follows the\n",
         "table, with Devin's DAILY and WEEKLY quota (never a 5-hour window) and its\n",
@@ -912,6 +945,21 @@ pub struct UsageArgs {
     /// Also read the other machines set up under [machines] in ~/.mcc/config.toml, over SSH (slower; without it, only this machine's accounts are shown)
     #[arg(long, conflicts_with_all = ["profile", "json", "only", "machine_protocol"])]
     pub remote: bool,
+
+    #[arg(
+        long,
+        value_name = "SECS",
+        value_parser = clap::value_parser!(u64).range(crate::commands::usage::WATCH_MIN_SECS..),
+        conflicts_with_all = ["json", "json_v2", "remote"],
+        help = concat!(
+            "Keep the table on screen and redraw it every SECS seconds until Ctrl+C (at least ",
+            watch_min_secs!(),
+            "; ",
+            watch_live_min_secs!(),
+            " with a live lookup: --all or `[usage] live = true`)"
+        )
+    )]
+    pub watch: Option<u64>,
 }
 
 /// A profile name as `--only` takes it: the alias rules, so a name can be
