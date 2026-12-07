@@ -12,6 +12,8 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ### Fixed
 
+- `mcc usage --watch SECS` now shows the one-time live usage notice before its first live lookup when `[usage] live = true` is turned on while it runs (`mcc config set usage.live true` in another terminal), and records it in `live_disclosed_at`, as plain `mcc usage` does. The Devin notice does the same when Devin's login appears mid-watch. Before, the watch checked the notices only once, before its first refresh, so it could look accounts up live without ever showing them. On a terminal the notice is printed again after the screen is cleared, so it stays visible. ([#171](https://github.com/luongnv89/mcc/issues/171))
+
 - `mcc usage` no longer shows an account as still used up after `mcc usage --all` just showed it reset. When Anthropic lowers an account's usage inside a window (limits reset early, the same `resets_at`), the live lookup showed the new number but saved the old, higher one: since 0.15.0 its write merged with the usage cache (`~/.mcc/state/<alias>/usage.json`) and the usage export, where the higher number of a window wins for 10 minutes, and each `--all` in that time kept it there. A live lookup now replaces both files with what the server says. The status-line shim still merges its sessions' numbers as before.
 
 ## [0.16.0] - 2026-12-05
