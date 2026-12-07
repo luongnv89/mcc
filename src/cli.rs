@@ -210,6 +210,7 @@ pub enum Command {
         "  mcc usage --all --only work   Look up only `work` live (and refresh it)\n",
         "  mcc usage --json | jq '.[] | {name, weekly: .usage.weekly.percent}'\n",
         "  mcc usage --json-v2 | jq '.profiles[].name'   Versioned: {\"schema\": 2, \"profiles\": [...]}\n",
+        "  mcc usage --json-v2 | jq .refreshed_at   When the last --all of every account finished (or null)\n",
         "  mcc usage --watch 30          Redraw every 30 seconds until Ctrl+C\n",
         "  mcc usage --all --watch 300   Look every account up live every 5 minutes\n",
         "\n",

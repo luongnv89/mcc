@@ -55,6 +55,8 @@ mcc 0.14.0+: `local_reason` (`not_logged_in`, `token_expired` or `unauthorized`)
 
 mcc 0.12.0+, only when other machines are set up under `[machines.NAME]` (mcc 0.14.0+: and only with `--remote`): a top-level `updated_at` (this machine's own last update) and a `machines` key after `profiles`: `[{"name", "host", "updated_at", "error", "profiles": [...]}]`. `error` is `null` or a code (`unreachable`, `timed_out`, `mcc_not_found`, `outdated`, `incompatible`, `failed`, `no_ssh`, `invalid_config`); one machine's error leaves the others readable. Each profile row, here and under `machines`, then also has `account_id` (a SHA-256 of the account's email and organization, the same on every machine) and `also_on` (the other machines that account is on). Rows under `machines` always have `account: null`. Every row of an account shows its newest numbers from any machine.
 
+After mcc 0.16.0: a top-level `refreshed_at` after `profiles`: when the last `mcc usage --all` of every account finished on this machine (RFC 3339, UTC), or `null` when none has. A row's `usage.updated_at` moves whenever the status line caches that account; `refreshed_at` moves only with a full `--all` (also with `--remote`, and when some lookups failed), never with `--all --only`, the status line, `MCC_NO_USAGE=1` or an `--all` stopped with Ctrl+C. Treat a missing key as `null` (an older mcc).
+
 ### `mcc project list --json-v2` → `projects[]`
 
 `{"path", "profile", "allow"}`. `path` covers everything below it; the deepest matching path wins. `allow` lists the profiles `mcc run` may offer at a limit.
