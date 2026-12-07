@@ -770,8 +770,6 @@ pub fn seed_usage_cache_by(
     sb.write(&rel, &serde_json::to_string_pretty(&record).unwrap());
 }
 
-/// default + `work` logged in (each with its own token), `lab` logged out,
-/// with the live usage lookup on.
 /// `mcc ARGS` (a `--watch`) run piped, with `envs` added, stopped after
 /// `ticks` refreshes 1.5 s apart: `between` runs once the first table is
 /// printed, as a command in another terminal would between two refreshes
@@ -820,6 +818,8 @@ pub fn replace_file(sb: &Sandbox, rel: &str, content: &str) {
     std::fs::rename(&tmp, sb.path(rel)).unwrap();
 }
 
+/// default + `work` logged in (each with its own token), `lab` logged out,
+/// with the live usage lookup on.
 pub fn usage_sandbox() -> Sandbox {
     let sb = Sandbox::new();
     sb.seed_default();
