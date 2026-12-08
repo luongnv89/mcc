@@ -190,6 +190,125 @@ pub struct Window {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
+/// A weekly limit on one model (Fable, say), beside the weekly window that
+/// covers every model: a `limits[]` row of kind `weekly_scoped` in the
+/// usage API's answer, named by its `scope.model`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelWindow {
+    /// The model's display name, as the API gives it ("Fable").
+    pub model: String,
+    pub percent: f64,
+    #[serde(serialize_with = "ser_time", deserialize_with = "de_time", default)]
+    pub resets_at: Option<DateTime<Utc>>,
+}
+
+/// An amount of money exactly as the usage API gives it: `amount_minor`
+/// units of `currency`, with `exponent` decimal places (USD 1234 / 2 is
+/// $12.34).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Money {
+    pub amount_minor: i64,
+    pub currency: String,
+    pub exponent: u32,
+}
+
+impl Money {
+    pub fn amount(&self) -> f64 {
+        self.amount_minor as f64 / 10f64.powi(self.exponent as i32)
+    }
+
+    /// "$12.34" for US dollars, "12.34 EUR" for any other currency.
+    pub fn text(&self) -> String {
+        let places = self.exponent as usize;
+        let n = format!("{:.places$}", self.amount());
+        match self.currency.as_str() {
+            "USD" => format!("${n}"),
+            c => format!("{n} {c}"),
+        }
+    }
+}
+
+/// The account's usage credits (extra usage past the plan's limits), from
+/// the usage API's `spend` object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Credits {
+    /// Whether usage credits are turned on for the account.
+    pub enabled: bool,
+    /// Spent this period.
+    #[serde(default)]
+    pub used: Option<Money>,
+    /// The spend limit, when one is set.
+    #[serde(default)]
+    pub limit: Option<Money>,
+    /// Prepaid credits left, when the account has a balance.
+    #[serde(default)]
+    pub balance: Option<Money>,
+}
+
+impl Credits {
+    /// Whether there is anything worth showing: credits are on, or some
+    /// were spent, or some are left.
+    pub fn worth_showing(&self) -> bool {
+        let positive = |m: &Option<Money>| m.as_ref().is_some_and(|m| m.amount_minor > 0);
+        self.enabled || positive(&self.used) || positive(&self.balance)
+    }
+
+    /// "$12.00 left", "$3.20 of $50.00 used", "$3.20 used", "on"; " (off)"
+    /// follows when credits are turned off.
+    pub fn text(&self) -> String {
+        let used = self.used.as_ref().filter(|m| m.amount_minor > 0);
+        let mut parts = Vec::new();
+        if let Some(b) = &self.balance {
+            parts.push(format!("{} left", b.text()));
+        }
+        match (used, &self.limit) {
+            (Some(u), Some(l)) => parts.push(format!("{} of {} used", u.text(), l.text())),
+            (Some(u), None) => parts.push(format!("{} used", u.text())),
+            (None, Some(l)) => parts.push(format!("{} limit", l.text())),
+            (None, None) => {}
+        }
+        let mut text = if parts.is_empty() {
+            "on".to_string()
+        } else {
+            parts.join(", ")
+        };
+        if !self.enabled {
+            text = if parts.is_empty() {
+                "off".into()
+            } else {
+                format!("{text} (off)")
+            };
+        }
+        text
+    }
+}
+
+/// What the usage API tells beside the 5-hour and weekly windows: weekly
+/// limits on single models, and usage credits. Only a live lookup sees it
+/// (Claude Code's status line gives the two windows alone); `mcc usage
+/// --all` saves it to [`EXTRAS_FILE`] for the cached reads.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Extras {
+    /// When it was looked up; null for this run's own live lookup.
+    #[serde(serialize_with = "ser_time", deserialize_with = "de_time", default)]
+    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub models: Vec<ModelWindow>,
+    #[serde(default)]
+    pub credits: Option<Credits>,
+}
+
+impl Extras {
+    fn is_empty(&self) -> bool {
+        self.models.is_empty() && self.credits.is_none()
+    }
+}
+
+/// Where `mcc usage --all` saves [`Extras`] in a profile's state dir:
+/// apart from the status line's `usage.json`, which the status line
+/// rewrites on every refresh.
+pub const EXTRAS_FILE: &str = "usage-extras.json";
+
 /// A profile's 5-hour and weekly usage. Read back only from another
 /// machine's `mcc usage` (#130).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +354,10 @@ pub struct Usage {
     /// gets it beside the row, in a `--machine-protocol` answer.
     #[serde(skip)]
     pub measured_by: Option<crate::usage_export::MeasuredBy>,
+    /// Weekly limits on single models (Fable) and usage credits, when a
+    /// live lookup found them ([`Extras`]). Left out of the JSON otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras: Option<Extras>,
 }
 
 impl Usage {
@@ -252,6 +375,7 @@ impl Usage {
             budget_usd: None,
             own_updated_at: None,
             measured_by: None,
+            extras: None,
         }
     }
 
@@ -269,6 +393,7 @@ impl Usage {
             budget_usd: None,
             own_updated_at: None,
             measured_by: None,
+            extras: None,
         }
     }
 
@@ -1139,8 +1264,16 @@ pub fn read_all(paths: &Paths, targets: &[Target]) -> Vec<Usage> {
             if t.api_key {
                 return api_key_usage(paths, t, false);
             }
-            let path = paths.profile_state_dir(&t.name).join(USAGE_FILE);
-            read_cached(&path, now)
+            let dir = paths.profile_state_dir(&t.name);
+            let mut u = read_cached(&dir.join(USAGE_FILE), now);
+            // Saved before the profile's account last switched (`mcc
+            // default`, `mcc login`, `/login`): perhaps the old account's.
+            u.extras =
+                read_extras(&dir.join(EXTRAS_FILE), u.measured_by.as_ref(), now).filter(|x| {
+                    x.updated_at
+                        .is_some_and(|at| !crate::usage_export::switched_since(paths, &t.name, at))
+                });
+            u
         })
         .collect();
     log_outcomes("cached", targets, &all);
@@ -1198,6 +1331,9 @@ pub fn stamp_live(all: &mut [Usage], at: DateTime<Utc>) {
     for u in all {
         if u.status == Status::Ok && u.source == Some(Source::Live) && u.updated_at.is_none() {
             u.updated_at = Some(at);
+            if let Some(x) = u.extras.as_mut().filter(|x| x.updated_at.is_none()) {
+                x.updated_at = Some(at);
+            }
         }
     }
 }
@@ -1300,6 +1436,7 @@ pub fn save_to_cache(
             if let Some(identity) = &identity {
                 crate::usage_export::stamp(&mut record, identity);
             }
+            save_extras(paths, &t.name, u, now);
         }
         let path = paths.profile_state_dir(&t.name).join(USAGE_FILE);
         // As it is, never merged with what the status line cached (#153):
@@ -1325,6 +1462,66 @@ pub fn save_to_cache(
             ),
         }
     }
+}
+
+/// Save what a live lookup found beside the two windows ([`Extras`]) to
+/// `name`'s [`EXTRAS_FILE`], stamped with the time and the account (when
+/// known), so the cached reads can show it; remove the file when the
+/// lookup found none. Best effort: a failure is logged, never an error.
+fn save_extras(paths: &Paths, name: &str, u: &Usage, now: DateTime<Utc>) {
+    let path = paths.profile_state_dir(name).join(EXTRAS_FILE);
+    let Some(extras) = &u.extras else {
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::log::write(
+                "WARN",
+                &format!("usage {name}: old extras not removed: {e}"),
+            );
+        }
+        return;
+    };
+    let mut record = match serde_json::to_value(Extras {
+        updated_at: Some(now),
+        ..extras.clone()
+    }) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if let Some(m) = &u.measured_by {
+        m.stamp(&mut record);
+    }
+    if let Err(e) = crate::commands::statusline::write_json(&path, &record) {
+        crate::log::write("WARN", &format!("usage {name}: extras not saved: {e:#}"));
+    }
+}
+
+/// `name`'s saved [`Extras`], as of `now`: none when another account
+/// than `account` (the one the cached windows name) saved them, and
+/// without the model limits that have reset since. `None` when nothing
+/// is left.
+fn read_extras(
+    path: &Path,
+    account: Option<&crate::usage_export::MeasuredBy>,
+    now: DateTime<Utc>,
+) -> Option<Extras> {
+    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let saved_by = crate::usage_export::MeasuredBy::of_record(&v);
+    if let (Some(a), Some(b)) = (account, &saved_by)
+        && a.account_uuid != b.account_uuid
+    {
+        return None;
+    }
+    let mut extras: Extras = serde_json::from_value(v).ok()?;
+    let week = chrono::Duration::days(7);
+    let updated_at = extras.updated_at;
+    extras
+        .models
+        .retain(|m| match m.resets_at.or(updated_at.map(|t| t + week)) {
+            Some(t) => t > now,
+            None => false,
+        });
+    (!extras.is_empty()).then_some(extras)
 }
 
 /// When the last `mcc usage --all` of every account finished on this
@@ -1554,7 +1751,67 @@ fn parse_response(body: &str) -> Option<Usage> {
     let known = ["five_hour", "seven_day", "limits"]
         .iter()
         .any(|k| obj.contains_key(*k));
-    (known || five_hour.is_some() || weekly.is_some()).then(|| Usage::ok(five_hour, weekly))
+    if !(known || five_hour.is_some() || weekly.is_some()) {
+        return None;
+    }
+    let mut u = Usage::ok(five_hour, weekly);
+    let extras = Extras {
+        updated_at: None,
+        models: model_windows(&v),
+        credits: v.get("spend").and_then(credits),
+    };
+    u.extras = (!extras.is_empty()).then_some(extras);
+    Some(u)
+}
+
+/// The `limits[]` rows of kind `weekly_scoped` that name a model. Rows
+/// are told apart by `kind`, never by their label.
+fn model_windows(v: &Value) -> Vec<ModelWindow> {
+    let Some(rows) = v.get("limits").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter(|l| l.get("kind").and_then(Value::as_str) == Some("weekly_scoped"))
+        .filter_map(|l| {
+            let model = l.get("scope")?.get("model")?;
+            let name = ["display_name", "id"].iter().find_map(|k| {
+                model
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            })?;
+            let w = window(l, "percent")?;
+            Some(ModelWindow {
+                model: name.to_string(),
+                percent: w.percent,
+                resets_at: w.resets_at,
+            })
+        })
+        .collect()
+}
+
+/// The usage API's `spend` object; `None` when it says nothing usable.
+fn credits(spend: &Value) -> Option<Credits> {
+    let enabled = spend.get("enabled")?.as_bool()?;
+    let money = |key: &str| spend.get(key).and_then(money);
+    Some(Credits {
+        enabled,
+        used: money("used"),
+        limit: money("limit"),
+        balance: money("balance"),
+    })
+}
+
+/// `{"amount_minor": 1234, "currency": "USD", "exponent": 2}`; an
+/// exponent past 9 is not money.
+fn money(v: &Value) -> Option<Money> {
+    Some(Money {
+        amount_minor: v.get("amount_minor")?.as_i64()?,
+        currency: v.get("currency")?.as_str()?.to_string(),
+        exponent: u32::try_from(v.get("exponent")?.as_u64()?)
+            .ok()
+            .filter(|e| *e <= 9)?,
+    })
 }
 
 fn window(v: &Value, key: &str) -> Option<Window> {
@@ -1731,6 +1988,195 @@ mod tests {
         let w = u.weekly.unwrap();
         assert_eq!(w.percent, 25.25);
         assert_eq!(w.resets_at, Some(at("2026-10-13T00:00:00Z")));
+        // A scoped row that names no model is no model limit.
+        assert_eq!(u.extras, None);
+    }
+
+    /// The usage API's answer as it came for a Team seat in December 2026
+    /// (most of its null fields left out): a Fable limit, credits off.
+    const DEC_2026: &str = r#"{
+        "five_hour": {"utilization": 0.0, "resets_at": null, "used_dollars": null},
+        "seven_day": {"utilization": 12.0, "resets_at": "2026-12-15T13:00:00.337891+00:00"},
+        "seven_day_opus": null,
+        "extra_usage": {"is_enabled": false, "monthly_limit": null, "used_credits": null, "currency": null},
+        "limits": [
+            {"kind": "session", "group": "session", "percent": 0, "resets_at": null, "scope": null},
+            {"kind": "weekly_all", "group": "weekly", "percent": 12, "resets_at": "2026-12-15T13:00:00.337891+00:00", "scope": null},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 31, "resets_at": "2026-12-15T13:00:00+00:00",
+             "scope": {"model": {"id": null, "display_name": "Fable"}, "surface": null}}
+        ],
+        "spend": {
+            "used": {"amount_minor": 0, "currency": "USD", "exponent": 2},
+            "limit": null, "percent": 0, "enabled": false, "cap": null, "balance": null
+        },
+        "weekly_scoped_shares": [{"limit_index": 2, "used_percent_of_weekly": 0, "allowance_percent_of_weekly": 50}]
+    }"#;
+
+    #[test]
+    fn reads_model_limits_and_credits() {
+        let u = parse_response(DEC_2026).unwrap();
+        // The two windows read as before.
+        assert_eq!(u.five_hour.as_ref().unwrap().percent, 0.0);
+        assert_eq!(u.weekly.as_ref().unwrap().percent, 12.0);
+        let x = u.extras.unwrap();
+        assert_eq!(
+            x.models,
+            vec![ModelWindow {
+                model: "Fable".into(),
+                percent: 31.0,
+                resets_at: Some(at("2026-12-15T13:00:00Z")),
+            }]
+        );
+        let c = x.credits.unwrap();
+        assert!(!c.enabled);
+        assert_eq!(
+            c.used,
+            Some(Money {
+                amount_minor: 0,
+                currency: "USD".into(),
+                exponent: 2
+            })
+        );
+        assert_eq!((c.limit, c.balance), (None, None));
+        assert!(
+            !Credits {
+                enabled: false,
+                used: c.used.clone(),
+                limit: None,
+                balance: None
+            }
+            .worth_showing()
+        );
+        assert_eq!(x.updated_at, None);
+    }
+
+    #[test]
+    fn credits_text() {
+        let usd = |minor| {
+            Some(Money {
+                amount_minor: minor,
+                currency: "USD".into(),
+                exponent: 2,
+            })
+        };
+        let c = |enabled, used, limit, balance| Credits {
+            enabled,
+            used,
+            limit,
+            balance,
+        };
+        assert_eq!(
+            c(true, usd(320), usd(5000), None).text(),
+            "$3.20 of $50.00 used"
+        );
+        assert_eq!(c(true, usd(320), None, None).text(), "$3.20 used");
+        assert_eq!(c(true, usd(0), usd(5000), None).text(), "$50.00 limit");
+        assert_eq!(c(true, usd(0), None, usd(1200)).text(), "$12.00 left");
+        assert_eq!(c(true, usd(0), None, None).text(), "on");
+        assert_eq!(c(false, None, None, usd(1200)).text(), "$12.00 left (off)");
+        assert!(c(false, None, None, usd(1200)).worth_showing());
+        assert!(c(false, usd(1), None, None).worth_showing());
+        assert!(!c(false, usd(0), None, usd(0)).worth_showing());
+        let eur = Money {
+            amount_minor: 1234,
+            currency: "EUR".into(),
+            exponent: 2,
+        };
+        assert_eq!(eur.text(), "12.34 EUR");
+        // Money that is not money is left out, not guessed at.
+        assert_eq!(
+            money(&serde_json::json!({"amount_minor": 1, "currency": "USD"})),
+            None
+        );
+        assert_eq!(
+            money(&serde_json::json!({"amount_minor": 1, "currency": "USD", "exponent": 40})),
+            None
+        );
+    }
+
+    #[test]
+    fn extras_saved_by_a_live_lookup_read_back() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::new(d.path().to_path_buf());
+        let now = at("2026-12-08T12:00:00Z");
+        let mut live = parse_response(DEC_2026).unwrap().with_source(Source::Live);
+        live.extras.as_mut().unwrap().credits = Some(Credits {
+            enabled: true,
+            used: None,
+            limit: None,
+            balance: Some(Money {
+                amount_minor: 1200,
+                currency: "USD".into(),
+                exponent: 2,
+            }),
+        });
+        live.measured_by = Some(crate::usage_export::MeasuredBy {
+            account_uuid: "acct-1".into(),
+            org_uuid: None,
+        });
+        save_extras(&paths, "work", &live, now);
+        let path = paths.profile_state_dir("work").join(EXTRAS_FILE);
+
+        let later = at("2026-12-08T12:10:00Z");
+        let x = read_extras(&path, live.measured_by.as_ref(), later).unwrap();
+        assert_eq!(x.updated_at, Some(now));
+        assert_eq!(x.models, live.extras.as_ref().unwrap().models);
+        assert_eq!(x.credits, live.extras.as_ref().unwrap().credits);
+        // Unknown account on the cached windows: still shown.
+        assert!(read_extras(&path, None, later).is_some());
+        // Another account's: never shown.
+        let other = crate::usage_export::MeasuredBy {
+            account_uuid: "acct-2".into(),
+            org_uuid: None,
+        };
+        assert_eq!(read_extras(&path, Some(&other), later), None);
+        // Once the Fable limit has reset only the credits are left.
+        let after_reset = read_extras(&path, None, at("2026-12-15T13:00:01Z")).unwrap();
+        assert!(after_reset.models.is_empty());
+        assert!(after_reset.credits.is_some());
+
+        // Through read_all: shown, until the account switches after they
+        // were saved.
+        let target = Target {
+            name: "work".into(),
+            config_dir: d.path().join("work"),
+            is_default: false,
+            api_key: false,
+            budget_usd: None,
+        };
+        let read = || {
+            read_all(&paths, std::slice::from_ref(&target))
+                .remove(0)
+                .extras
+        };
+        assert!(read().is_some());
+        let marker = paths
+            .profile_state_dir("work")
+            .join(crate::usage_export::SWITCHED_FILE);
+        std::fs::write(&marker, "2026-12-08T11:00:00Z").unwrap();
+        assert!(read().is_some(), "a switch before they were saved");
+        std::fs::write(&marker, "2026-12-08T12:00:00Z").unwrap();
+        assert_eq!(read(), None, "a switch in the same second");
+        std::fs::write(&marker, "garbage").unwrap();
+        assert_eq!(read(), None, "in doubt");
+        std::fs::remove_file(&marker).unwrap();
+
+        // A lookup that found none removes what an earlier one saved.
+        save_extras(&paths, "work", &Usage::ok(None, None), now);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn usage_without_extras_reads_as_before() {
+        // An older mcc's row (no `extras`) reads, and one without extras
+        // writes no `extras` key.
+        let u: Usage = serde_json::from_value(serde_json::json!({
+            "status": "ok", "reason": null, "five_hour": null,
+            "weekly": {"percent": 3.0, "resets_at": null}, "source": "cache", "updated_at": null
+        }))
+        .unwrap();
+        assert_eq!(u.extras, None);
+        assert!(serde_json::to_value(&u).unwrap().get("extras").is_none());
     }
 
     #[test]

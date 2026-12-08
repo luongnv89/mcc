@@ -1275,6 +1275,17 @@ enum Switch {
     Unknown,
 }
 
+/// Whether `alias`'s account may have switched at or after `t`, so that
+/// what was saved at `t` may be the old account's: `true` when the switch
+/// is at or after `t`'s whole second, or the marker can't be read.
+pub fn switched_since(paths: &Paths, alias: &str, t: DateTime<Utc>) -> bool {
+    match switched_at(paths, alias) {
+        Switch::Never => false,
+        Switch::At(s) => s + chrono::Duration::seconds(1) > t,
+        Switch::Unknown => true,
+    }
+}
+
 /// `alias`'s [`SWITCHED_FILE`], read for [`predates_switch`] (the shim) and
 /// [`Lookup::vouches_for`] (the other writers).
 fn switched_at(paths: &Paths, alias: &str) -> Switch {
