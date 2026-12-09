@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Changed
+
+- `mcc usage` shows each account's weekly model limits (Fable) and usage credits in the usage table itself, right after the `WEEKLY` column, instead of in a separate block: a `FABLE` column and a `CREDITS` column when an account has credits, then the weekly window's `RESETS IN` (and a `FABLE RESETS IN` only when Fable resets at another time than the weekly window). When the saved limits are older than the row's usage, `UPDATED` shows both ages (`just now, Fable 2h ago`). When the table would need a narrower bar or lose its `UPDATED` column to fit these columns, they move to the block under it as before, so the table still fits 80 columns; a profile without usage keeps its saved limits and credits in that block either way. ([#176](https://github.com/luongnv89/mcc/issues/176), [#178](https://github.com/luongnv89/mcc/issues/178))
+
 ## [0.18.0] - 2026-12-09
 
 `mcc usage` now shows each account's weekly limits on single models, such as Fable, and its usage credits, in a block under the usage table. They come from a live lookup (`mcc usage --all` or `[usage] live = true`), are saved for plain `mcc usage` with their own UPDATED age, and appear in `--json` and `--json-v2` as an additive `usage.extras` object; the usage export (`mcc-usage/1`) is unchanged.
