@@ -52,7 +52,21 @@
           <h2>Unreleased</h2>
           <span class="pill pill-muted">main</span>
         </div>
-        <p style="margin:0">Nothing yet beyond 0.17.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+        <p style="margin:0">Nothing yet beyond 0.18.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+      </article>
+
+      <article class="release" id="v0.18.0">
+        <div class="release-head">
+          <h2>0.18.0</h2>
+          <span class="pill pill-muted">2026-12-09</span>
+        </div>
+        <p><code>mcc usage</code> now shows each account's weekly limits on single models, such as Fable, and its usage credits. Apps and scripts that read <code>mcc usage --json</code> or <code>--json-v2</code> get them too, and existing readers keep working unchanged. <a href="https://github.com/luongnv89/mcc/releases/tag/v0.18.0">Release v0.18.0</a>.</p>
+
+        <h3>Added</h3>
+        <ul>
+          <li><code>mcc usage</code> shows each account's weekly limits on single models, such as Fable, and its usage credits, in a block under the table: the model, its percent used and time until reset, and a <code>CREDITS</code> column (<code>$3.20 of $50.00 used</code>, <code>$12.00 left</code>) only when an account has credits turned on, spent or left. Only a live lookup sees them, as Claude Code's status line reports the 5-hour and weekly windows alone, so they come from <code>mcc usage --all</code> or <code>[usage] live = true</code>. <code>--all</code> saves them, so plain <code>mcc usage</code> keeps showing the last numbers it got, with their own <code>UPDATED</code> age. A model limit that has reset since, or one saved before the profile's account last changed, is not shown. See <a href="docs.html#cmd-usage">mcc usage</a>.</li>
+          <li>In <code>mcc usage</code> and <code>mcc list</code> <code>--json</code> and <code>--json-v2</code>, a profile's <code>usage</code> gains an <code>extras</code> object with the model limits (<code>models[]</code>) and usage credits (<code>credits</code>, with exact amounts), left out when there is none. The key is additive, so existing readers are unaffected, and the usage export for other apps is unchanged. See <a href="docs.html#cmd-usage">mcc usage</a>.</li>
+        </ul>
       </article>
 
       <article class="release" id="v0.17.0">

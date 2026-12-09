@@ -4,9 +4,13 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-09
+
+`mcc usage` now shows each account's weekly limits on single models, such as Fable, and its usage credits, in a block under the usage table. They come from a live lookup (`mcc usage --all` or `[usage] live = true`), are saved for plain `mcc usage` with their own UPDATED age, and appear in `--json` and `--json-v2` as an additive `usage.extras` object; the usage export (`mcc-usage/1`) is unchanged.
+
 ### Added
 
-- `mcc usage` now shows each account's weekly limits on single models, such as Fable, and its usage credits. They appear in a block under the table: the model, its percent used and time until reset, and a CREDITS column (`$3.20 of $50.00 used`, `$12.00 left`) only when an account has credits turned on, spent or left. Only a live lookup sees them (Claude Code's status line reports the 5-hour and weekly windows alone), so they come from `mcc usage --all` or `[usage] live = true`. `--all` saves them to `~/.mcc/state/<alias>/usage-extras.json` for plain `mcc usage`, with their own UPDATED age, shown whenever the block fits the terminal (80 columns included), even when the table drops its own; a model limit that has reset since, or another account's, is not shown. Extras saved before the profile's account last switched (`mcc default`, `mcc login`, `/login`) are not shown. Control characters in the model names and currency codes the API sends are removed, so they can't drive the terminal. In `mcc usage` and `mcc list` `--json` and `--json-v2`, a profile's `usage` gains an `extras` object (`updated_at`, `models[]` with `model`, `percent`, `resets_at`, and `credits` with `enabled` and `used`, `limit`, `balance` as `{amount_minor, currency, exponent}`), left out when there is none. The key is additive, and the usage export (`mcc-usage/1`) is unchanged.
+- `mcc usage` now shows each account's weekly limits on single models, such as Fable, and its usage credits. They appear in a block under the table: the model, its percent used and time until reset, and a CREDITS column (`$3.20 of $50.00 used`, `$12.00 left`) only when an account has credits turned on, spent or left. Only a live lookup sees them (Claude Code's status line reports the 5-hour and weekly windows alone), so they come from `mcc usage --all` or `[usage] live = true`. `--all` saves them to `~/.mcc/state/<alias>/usage-extras.json` for plain `mcc usage`, with their own UPDATED age, shown whenever the block fits the terminal (80 columns included), even when the table drops its own; a model limit that has reset since, or another account's, is not shown. Extras saved before the profile's account last switched (`mcc default`, `mcc login`, `/login`) are not shown. Control characters in the model names and currency codes the API sends are removed, so they can't drive the terminal. In `mcc usage` and `mcc list` `--json` and `--json-v2`, a profile's `usage` gains an `extras` object (`updated_at`, `models[]` with `model`, `percent`, `resets_at`, and `credits` with `enabled` and `used`, `limit`, `balance` as `{amount_minor, currency, exponent}`), left out when there is none. The key is additive, and the usage export (`mcc-usage/1`) is unchanged. ([#175](https://github.com/luongnv89/mcc/issues/175))
 
 ## [0.17.0] - 2026-12-07
 
@@ -310,7 +314,8 @@ The first version of mcc.
 - Access tokens are kept in memory only, sent only to the usage endpoint for their own profile, and never printed, logged or written to disk. Expired tokens are never sent. ([#15](https://github.com/luongnv89/mcc/pull/15))
 - GitHub private vulnerability reporting is enabled, and `contact@luongnv.com` is listed as the security contact. ([#21](https://github.com/luongnv89/mcc/pull/21))
 
-[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/luongnv89/mcc/releases/tag/v0.18.0
 [0.17.0]: https://github.com/luongnv89/mcc/releases/tag/v0.17.0
 [0.16.0]: https://github.com/luongnv89/mcc/releases/tag/v0.16.0
 [0.15.0]: https://github.com/luongnv89/mcc/releases/tag/v0.15.0
