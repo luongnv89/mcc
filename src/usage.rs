@@ -202,6 +202,13 @@ pub struct ModelWindow {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
+/// `text` without its control characters, so a model name or currency
+/// code from the usage API (or a cache or another machine) can't drive
+/// the terminal.
+pub fn printable(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 /// An amount of money exactly as the usage API gives it: `amount_minor`
 /// units of `currency`, with `exponent` decimal places (USD 1234 / 2 is
 /// $12.34).
@@ -221,7 +228,7 @@ impl Money {
     pub fn text(&self) -> String {
         let places = self.exponent as usize;
         let n = format!("{:.places$}", self.amount());
-        match self.currency.as_str() {
+        match printable(&self.currency).as_str() {
             "USD" => format!("${n}"),
             c => format!("{n} {c}"),
         }
@@ -1775,14 +1782,12 @@ fn model_windows(v: &Value) -> Vec<ModelWindow> {
         .filter_map(|l| {
             let model = l.get("scope")?.get("model")?;
             let name = ["display_name", "id"].iter().find_map(|k| {
-                model
-                    .get(*k)
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                let s = printable(model.get(*k)?.as_str()?);
+                (!s.is_empty()).then_some(s)
             })?;
             let w = window(l, "percent")?;
             Some(ModelWindow {
-                model: name.to_string(),
+                model: name,
                 percent: w.percent,
                 resets_at: w.resets_at,
             })
@@ -1803,11 +1808,13 @@ fn credits(spend: &Value) -> Option<Credits> {
 }
 
 /// `{"amount_minor": 1234, "currency": "USD", "exponent": 2}`; an
-/// exponent past 9 is not money.
+/// exponent past 9 is not money, nor is a currency of control characters
+/// alone (they are removed).
 fn money(v: &Value) -> Option<Money> {
+    let currency = printable(v.get("currency")?.as_str()?);
     Some(Money {
         amount_minor: v.get("amount_minor")?.as_i64()?,
-        currency: v.get("currency")?.as_str()?.to_string(),
+        currency: (!currency.is_empty()).then_some(currency)?,
         exponent: u32::try_from(v.get("exponent")?.as_u64()?)
             .ok()
             .filter(|e| *e <= 9)?,
@@ -2048,6 +2055,42 @@ mod tests {
             .worth_showing()
         );
         assert_eq!(x.updated_at, None);
+    }
+
+    #[test]
+    fn strips_control_characters_from_model_and_currency() {
+        let body = r#"{
+            "limits": [
+                {"kind": "weekly_scoped", "percent": 31, "resets_at": null,
+                 "scope": {"model": {"id": null, "display_name": "Fa\u001b[2Jble\u0007"}}},
+                {"kind": "weekly_scoped", "percent": 5, "resets_at": null,
+                 "scope": {"model": {"id": "opus", "display_name": "\u001b\n"}}}
+            ],
+            "spend": {
+                "enabled": true,
+                "used": {"amount_minor": 320, "currency": "U\u001b]0;xSD\u0007", "exponent": 2},
+                "balance": {"amount_minor": 100, "currency": "\u001b", "exponent": 2}
+            }
+        }"#;
+        let x = parse_response(body).unwrap().extras.unwrap();
+        let names: Vec<&str> = x.models.iter().map(|m| m.model.as_str()).collect();
+        // A name of control characters alone falls back to the id.
+        assert_eq!(names, ["Fa[2Jble", "opus"]);
+        let c = x.credits.as_ref().unwrap();
+        assert_eq!(c.used.as_ref().unwrap().currency, "U]0;xSD");
+        // A currency of control characters alone is no money.
+        assert_eq!(c.balance, None);
+        let json = serde_json::to_string(&x).unwrap();
+        assert!(!json.contains("001b") && !json.contains('\u{1b}'), "{json}");
+        assert!(!c.text().chars().any(char::is_control), "{}", c.text());
+        // What a cache or another machine hands back is printed clean too.
+        let saved = Money {
+            amount_minor: 1234,
+            currency: "E\u{1b}[31mUR".into(),
+            exponent: 2,
+        };
+        assert_eq!(saved.text(), "12.34 E[31mUR");
+        assert_eq!(printable("Fa\u{1b}ble\t\n"), "Fable");
     }
 
     #[test]
