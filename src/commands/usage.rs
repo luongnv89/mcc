@@ -67,13 +67,22 @@ pub static WATCHING: AtomicBool = AtomicBool::new(false);
 /// How the table is laid out: the bar width of the usage cells (0 = no bar),
 /// whether the absolute reset time follows the relative one, and whether
 /// the UPDATED column (the age of cached usage) is shown. When the extras
-/// move to their own block under the table (no layout fits them in it), it
-/// keeps its own UPDATED column whenever it fits.
+/// move to their own block under the table (the table can't fit them as
+/// roomily as without), it keeps its own UPDATED column whenever it fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Layout {
     bar: usize,
     reset_time: bool,
     updated: bool,
+}
+
+impl Layout {
+    /// Whether this layout keeps what matters of `other`: a bar as wide, and
+    /// the UPDATED column wherever `other` has it. The absolute reset time,
+    /// the first thing a narrower layout drops, doesn't count.
+    fn as_roomy_as(self, other: Layout) -> bool {
+        self.bar >= other.bar && (self.updated || !other.updated)
+    }
 }
 
 /// Layouts tried, most generous first: the absolute reset time goes first,
@@ -821,9 +830,7 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
                         .into_iter()
                         .map(|t| (Line::Text(t), true)),
                 );
-                if !inline {
-                    extras_block(&mut lines, &entries, l, cols, now);
-                }
+                extras_block(&mut lines, &entries, inline, l, cols, now);
             }
             if !api_entries.is_empty() {
                 if !entries.is_empty() {
@@ -874,9 +881,7 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
                             .into_iter()
                             .map(|t| (Line::Text(t), true)),
                     );
-                    if !inline {
-                        extras_block(&mut lines, profiles, l, cols, now);
-                    }
+                    extras_block(&mut lines, profiles, inline, l, cols, now);
                 }
                 if !apis.is_empty() {
                     if !profiles.is_empty() {
@@ -913,16 +918,19 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
                 .unwrap_or(0)
         };
         // One table, the extras (FABLE, CREDITS) beside the weekly window,
-        // wherever a layout of it fits the terminal; else the extras go in
-        // a block under the table, so the table itself still fits.
+        // where a layout of it fits the terminal and is as roomy as the one
+        // the table gets with the extras in a block under it; else the
+        // block, so the extras never cost the table a wider bar or its
+        // UPDATED column (#178).
         let fit = |inline: bool| {
             let layout = ui::fit_layout(&LAYOUTS, |l| l.bar, |l| width(&lines(l, inline), false));
             let fits = cols.is_none_or(|c| width(&lines(layout, inline), false) <= c);
             (layout, fits)
         };
+        let (block_layout, block_fits) = fit(false);
         let (layout, inline) = match fit(true) {
-            (l, true) => (l, true),
-            _ => (fit(false).0, false),
+            (l, true) if !block_fits || l.as_roomy_as(block_layout) => (l, true),
+            _ => (block_layout, false),
         };
         let lines = lines(layout, inline);
         // A heading's rule spans the tables (API KEY blocks too), never
@@ -1736,9 +1744,10 @@ fn updated_cell(e: &Entry, now: DateTime<Utc>) -> String {
 }
 
 /// Where the profiles' table can't fit the terminal with [`ExtraColumns`]
-/// in it, the block under it for them instead: each weekly limit on a
-/// single model (Fable), and the account's usage credits when it has any.
-/// Empty when no profile has either.
+/// in it as roomily as without, the block under it for them instead (and,
+/// either way, for the rows without usage, which have no such cells): each
+/// weekly limit on a single model (Fable), and the account's usage credits
+/// when it has any. Empty when no profile has either.
 ///
 /// ```text
 /// PROFILE  MODEL  WEEKLY          RESETS IN                 CREDITS      UPDATED
@@ -1749,14 +1758,14 @@ fn updated_cell(e: &Entry, now: DateTime<Utc>) -> String {
 /// with it fits `cols` (the terminal's width, `None` when unknown), even
 /// when `layout` drops the profiles' table's own UPDATED column: plain
 /// `mcc usage` has no other way to tell how old they are.
-fn render_extras(
-    entries: &[Entry],
+fn render_extras<'a>(
+    entries: impl IntoIterator<Item = &'a Entry>,
     layout: Layout,
     cols: Option<usize>,
     now: DateTime<Utc>,
 ) -> Vec<String> {
     let shown: Vec<(&Entry, &usage::Extras)> = entries
-        .iter()
+        .into_iter()
         .filter_map(|e| {
             let x = e.usage.extras.as_ref()?;
             let credits = x
@@ -1899,15 +1908,22 @@ fn render_devin(e: &Entry, after: usize, layout: Layout, now: DateTime<Utc>) -> 
     lay_out(&headers, &[cells])
 }
 
-/// [`render_extras`]'s block, after a blank line, when it has rows.
+/// [`render_extras`]'s block, after a blank line, when it has rows. With
+/// the extras `inline` (columns of the profiles' table), only for the rows
+/// without usage: their reason spans the table's usage cells, so their
+/// saved extras would otherwise not show at all (#178).
 fn extras_block(
     lines: &mut Vec<(Line, bool)>,
     entries: &[Entry],
+    inline: bool,
     l: Layout,
     cols: Option<usize>,
     now: DateTime<Utc>,
 ) {
-    let block = render_extras(entries, l, cols, now);
+    let rows = entries
+        .iter()
+        .filter(|e| !inline || e.usage.status != Status::Ok);
+    let block = render_extras(rows, l, cols, now);
     if !block.is_empty() {
         lines.push((Line::Text(String::new()), false));
         lines.extend(block.into_iter().map(|t| (Line::Text(t), true)));
@@ -2334,6 +2350,156 @@ mod tests {
         let sent = serde_json::to_value(&entries[0]).unwrap();
         let got: Entry = serde_json::from_value(sent).unwrap();
         assert_eq!(got.usage.extras, entries[0].usage.extras);
+    }
+
+    #[test]
+    fn extras_layout_never_costs_the_table() {
+        // The extras go in the table only with as wide a bar, and UPDATED
+        // wherever the table with the block under it has it (#178).
+        assert!(LAYOUTS[1].as_roomy_as(LAYOUTS[0]), "the reset time may go");
+        assert!(LAYOUTS[0].as_roomy_as(LAYOUTS[1]));
+        assert!(!LAYOUTS[2].as_roomy_as(LAYOUTS[1]), "a narrower bar");
+        assert!(!LAYOUTS[3].as_roomy_as(LAYOUTS[2]), "no UPDATED");
+        assert!(LAYOUTS[3].as_roomy_as(LAYOUTS[3]));
+        assert!(!LAYOUTS[4].as_roomy_as(LAYOUTS[3]), "no bar");
+    }
+
+    #[test]
+    fn extras_of_rows_without_usage_stay_in_the_block() {
+        let now = at("2026-12-08T12:00:00Z");
+        let saved = Some(at("2026-12-08T10:00:00Z"));
+        let credits = usage::Credits {
+            enabled: true,
+            used: Some(usage::Money {
+                amount_minor: 320,
+                currency: "USD".into(),
+                exponent: 2,
+            }),
+            limit: Some(usage::Money {
+                amount_minor: 5000,
+                currency: "USD".into(),
+                exponent: 2,
+            }),
+            balance: None,
+        };
+        let fable = usage::ModelWindow {
+            model: "Fable".into(),
+            percent: 31.0,
+            resets_at: Some(at("2026-12-10T16:00:00Z")),
+        };
+        // A seat whose windows reset (no usage), with credits saved by
+        // `mcc usage --all`; and a row with usage and a Fable limit.
+        let mut idle = entry(
+            "seat",
+            None,
+            Usage::unavailable(Reason::NoData).with_source(usage::Source::Cache),
+        );
+        idle.usage.extras = Some(usage::Extras {
+            updated_at: saved,
+            models: Vec::new(),
+            credits: Some(credits),
+        });
+        let mut busy = entry(
+            "work",
+            None,
+            Usage::ok(
+                None,
+                Some(Window {
+                    percent: 20.0,
+                    resets_at: fable.resets_at,
+                }),
+            ),
+        );
+        busy.usage.extras = Some(usage::Extras {
+            updated_at: saved,
+            models: vec![fable],
+            credits: None,
+        });
+        let entries = [idle, busy];
+        let block = |inline: bool| -> Vec<String> {
+            let mut lines = Vec::new();
+            extras_block(&mut lines, &entries, inline, LAYOUTS[1], None, now);
+            lines
+                .iter()
+                .filter_map(|(l, _)| match l {
+                    Line::Text(t) => Some(plain(t)),
+                    Line::Heading(_) => None,
+                })
+                .collect()
+        };
+        // With the extras in the table, the block keeps the row without
+        // usage (its reason spans the table's usage cells), not the other.
+        let inline = block(true);
+        assert_eq!(inline[0], "", "a blank line first: {inline:?}");
+        assert!(inline[1].starts_with("PROFILE  MODEL"), "{inline:?}");
+        assert!(
+            inline[2].starts_with("seat") && inline[2].contains("$3.20 of $50.00 used"),
+            "{inline:?}"
+        );
+        assert!(inline[2].ends_with("2h ago"), "{inline:?}");
+        assert_eq!(inline.len(), 3, "{inline:?}");
+        // Without them, the block has both, as before.
+        let both = block(false);
+        assert!(both.iter().any(|l| l.starts_with("work")), "{both:?}");
+        assert!(both.iter().any(|l| l.starts_with("seat")), "{both:?}");
+        // And the table gives the row without usage no extras columns.
+        let table: Vec<String> = render(&entries, LAYOUTS[1], false, true, now)
+            .iter()
+            .map(|l| plain(l))
+            .collect();
+        assert!(!table[0].contains("CREDITS"), "{table:?}");
+        assert!(table[0].contains("FABLE"), "{table:?}");
+    }
+
+    #[test]
+    fn updated_cell_labels_saved_extras() {
+        let now = at("2026-12-08T12:00:00Z");
+        let saved = Some(at("2026-12-08T10:00:00Z"));
+        let with = |updated: Option<DateTime<Utc>>, extras: usage::Extras| {
+            let mut u = Usage::ok(
+                None,
+                Some(Window {
+                    percent: 20.0,
+                    resets_at: Some(at("2026-12-10T16:00:00Z")),
+                }),
+            );
+            u.updated_at = updated;
+            u.extras = Some(extras);
+            entry("work", None, u)
+        };
+        // Credits and no model limit: "credits" names the saved age.
+        let credits_only = with(
+            Some(at("2026-12-08T11:59:30Z")),
+            usage::Extras {
+                updated_at: saved,
+                models: Vec::new(),
+                credits: Some(usage::Credits {
+                    enabled: true,
+                    used: None,
+                    limit: None,
+                    balance: Some(usage::Money {
+                        amount_minor: 1200,
+                        currency: "USD".into(),
+                        exponent: 2,
+                    }),
+                }),
+            },
+        );
+        assert_eq!(updated_cell(&credits_only, now), "just now, credits 2h ago");
+        // Live usage (no age of its own) beside saved extras: theirs alone.
+        let live = with(
+            None,
+            usage::Extras {
+                updated_at: saved,
+                models: vec![usage::ModelWindow {
+                    model: "Fable".into(),
+                    percent: 31.0,
+                    resets_at: None,
+                }],
+                credits: None,
+            },
+        );
+        assert_eq!(updated_cell(&live, now), "Fable 2h ago");
     }
 
     #[test]

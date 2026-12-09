@@ -628,6 +628,21 @@ fn model_limits_are_columns_of_the_table_unless_too_narrow() {
         &narrow,
     );
     assert_match(r"(?m)^default\s+Fable\s+.*31%\s+3d 4h\s+2h ago$", &narrow);
+    // 110 columns: the table would fit FABLE only by dropping its UPDATED
+    // column, so the extras stay in the block and the table keeps its
+    // 10-cell bars and UPDATED (#178).
+    let mid = run("110");
+    let header = mid.lines().next().unwrap_or_default();
+    assert!(!header.contains("FABLE"), "{mid}");
+    assert_match(r"(?m)^# PROFILE .* WEEKLY\s+RESETS IN\s+UPDATED$", &mid);
+    assert_match(
+        r"(?m)^\d+ default ★ .* ██░░░░░░░░ 18%\s+3d 4h\s+12m ago$",
+        &mid,
+    );
+    assert_match(
+        r"(?m)^default\s+Fable\s+███░░░░░░░ 31%\s+3d 4h\s+2h ago$",
+        &mid,
+    );
     assert_no_token_lookup(&sb, &stub);
 }
 
