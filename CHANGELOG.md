@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- `mcc usage` now shows each account's weekly limits on single models, such as Fable, and its usage credits. They appear in a block under the table: the model, its percent used and time until reset, and a CREDITS column (`$3.20 of $50.00 used`, `$12.00 left`) only when an account has credits turned on, spent or left. Only a live lookup sees them (Claude Code's status line reports the 5-hour and weekly windows alone), so they come from `mcc usage --all` or `[usage] live = true`. `--all` saves them to `~/.mcc/state/<alias>/usage-extras.json` for plain `mcc usage`, with their own UPDATED age, shown whenever the block fits the terminal (80 columns included), even when the table drops its own; a model limit that has reset since, or another account's, is not shown. Extras saved before the profile's account last switched (`mcc default`, `mcc login`, `/login`) are not shown. Control characters in the model names and currency codes the API sends are removed, so they can't drive the terminal. In `mcc usage` and `mcc list` `--json` and `--json-v2`, a profile's `usage` gains an `extras` object (`updated_at`, `models[]` with `model`, `percent`, `resets_at`, and `credits` with `enabled` and `used`, `limit`, `balance` as `{amount_minor, currency, exponent}`), left out when there is none. The key is additive, and the usage export (`mcc-usage/1`) is unchanged.
+
 ## [0.17.0] - 2026-12-07
 
 `mcc usage --watch SECS` keeps the usage table on screen and redraws it every SECS seconds until Ctrl+C, so a terminal window can stay open on every account's usage; with `--all` it looks every account up live at each refresh. `mcc usage --json-v2` gains a top-level `refreshed_at` that says when every account's usage was last looked up live, an additive key that schema 2 readers can ignore. A live lookup now replaces the cached usage instead of merging with it, so `mcc usage` no longer shows an account as still used up just after `mcc usage --all` showed it reset.
