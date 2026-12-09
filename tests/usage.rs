@@ -577,6 +577,61 @@ fn cached_usage_fits_80_columns() {
 }
 
 #[test]
+fn model_limits_are_columns_of_the_table_unless_too_narrow() {
+    // default's Fable limit, saved by `mcc usage --all` 2 hours ago, resets
+    // with its weekly window.
+    let sb = cache_sandbox();
+    let now = chrono::Utc::now();
+    let secs = |s: i64| {
+        (now + chrono::Duration::seconds(s)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    sb.write(
+        ".mcc/state/default/usage-extras.json",
+        &serde_json::json!({
+            "updated_at": secs(-2 * 3600),
+            "models": [{"model": "Fable", "percent": 31.0, "resets_at": secs(3 * 86400 + 4 * 3600)}],
+            "credits": null,
+        })
+        .to_string(),
+    );
+    let stub = usage_stub();
+    let run = |cols: &str| {
+        stdout_of(
+            sb.mcc()
+                .env("MCC_USAGE_URL", &stub.url)
+                .env("COLUMNS", cols)
+                .arg("usage"),
+        )
+    };
+    // Wide: one table, FABLE right after the weekly window, without a
+    // RESETS IN of its own, and the saved limit's age beside the usage's.
+    let wide = run("500");
+    assert_match(
+        r"(?m)^# PROFILE .* WEEKLY\s+FABLE\s+RESETS IN\s+UPDATED$",
+        &wide,
+    );
+    assert_match(
+        r"(?m)^\d+ default ★ .* 18%\s+███░░░░░░░ 31%\s+3d 4h .*  12m ago, Fable 2h ago$",
+        &wide,
+    );
+    assert_match(r"(?m)^\d+ work .* 64%  —\s+3d 4h .*  1h ago$", &wide);
+    assert!(!wide.contains("MODEL"), "{wide}");
+    // 80 columns: the table fits without them, and they go under it.
+    let narrow = run("80");
+    for line in narrow.lines() {
+        assert!(console::measure_text_width(line) <= 80, "{line}");
+    }
+    let header = narrow.lines().next().unwrap_or_default();
+    assert!(!header.contains("FABLE"), "{narrow}");
+    assert_match(
+        r"(?m)^PROFILE\s+MODEL\s+WEEKLY\s+RESETS IN\s+UPDATED$",
+        &narrow,
+    );
+    assert_match(r"(?m)^default\s+Fable\s+.*31%\s+3d 4h\s+2h ago$", &narrow);
+    assert_no_token_lookup(&sb, &stub);
+}
+
+#[test]
 fn cached_usage_past_its_reset_is_obsolete() {
     let sb = cache_sandbox();
     // default's 5-hour window reset a minute ago; work's only window too.
