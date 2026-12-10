@@ -800,7 +800,7 @@ Plain `mcc usage` still shows this machine alone, since SSH slows it down. `mcc 
 ── lab (me@lab-box) · updated 5m ago ────────────────────────────────────────────────────────────────────────────
 # PROFILE    ALSO ON  LAST ACTIVE  LOGIN ENDS  5-HOUR  RESETS IN  WEEKLY          RESETS IN  PACE         UPDATED
 1 work       local    unknown      unknown     —                  ██░░░░░░░░ 20%  1d 0h      ~77% unused  30m ago
-2 default ★  —        just now     unknown     —                  ███░░░░░░░ 30%  1d 0h      5m ago
+2 default ★  —        just now     unknown     —                  ███░░░░░░░ 30%  1d 0h      ~65% unused  5m ago
 ```
 
 - **The same account on several machines.** Accounts are matched by a SHA-256 of their email and organization, so the email never leaves its machine and a personal plan and a work seat on one email stay apart, and ALSO ON names the other machines each one is on. Every row of an account shows its newest numbers from any machine, and this machine saves them to its own cache when they are newer, so `mcc list`, `mcc run` and the status line show them too. A time from another machine more than a minute ahead of this machine's clock is not believed: those numbers never count as the newest.
