@@ -200,6 +200,12 @@ struct Entry {
     /// that machine sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_reason: Option<Reason>,
+    /// Whether the account's weekly usage is on pace to be used by its
+    /// reset ([`usage::Pace`], #180), from the row's own numbers as shown
+    /// ([`pace_of`]); left out of the JSON where that can't be told. Set
+    /// just before output: a machine reading this one sets its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pacing: Option<usage::Pace>,
     #[serde(skip)]
     config_dir: PathBuf,
     /// An API-key profile's monthly budget, for its usage.
@@ -252,6 +258,7 @@ impl Entry {
             provider: Provider::Claude,
             auth: None,
             local_reason: None,
+            pacing: None,
             config_dir: dir.to_path_buf(),
             budget_usd: None,
         }
@@ -287,6 +294,7 @@ impl Entry {
             measured_by: None,
             auth: None,
             local_reason: None,
+            pacing: None,
             config_dir: PathBuf::new(),
             budget_usd: None,
         }
@@ -787,6 +795,15 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
         }
     }
 
+    // Each account's weekly pace (#180), from the numbers each row shows
+    // now that every merge is done: never from another account's.
+    for e in entries
+        .iter_mut()
+        .chain(machines.iter_mut().flatten().flat_map(|v| &mut v.profiles))
+    {
+        e.pacing = pace_of(e, now);
+    }
+
     let mut out = std::io::stdout().lock();
     if args.json || args.json_v2 {
         let rows: Vec<&Entry> = entries
@@ -816,7 +833,7 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
         // the terminal would only push the table above it into a narrower
         // layout than it needs (#132).
         let cols = ui::terminal_width();
-        let lines = |l: Layout, inline: bool| {
+        let lines = |l: Layout, inline: bool, pace: bool| {
             let mut lines: Vec<(Line, bool)> = Vec::new();
             if machines.is_some() {
                 lines.push((
@@ -826,11 +843,11 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
             }
             if !entries.is_empty() {
                 lines.extend(
-                    render(&entries, l, show_email, inline, now)
+                    render(&entries, l, show_email, inline, pace, now)
                         .into_iter()
                         .map(|t| (Line::Text(t), true)),
                 );
-                extras_block(&mut lines, &entries, inline, l, cols, now);
+                extras_block(&mut lines, &entries, inline, pace, l, cols, now);
             }
             if !api_entries.is_empty() {
                 if !entries.is_empty() {
@@ -877,11 +894,11 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
                 let (apis, devins) = rest.split_at(k);
                 if !profiles.is_empty() {
                     lines.extend(
-                        render(profiles, l, show_email, inline, now)
+                        render(profiles, l, show_email, inline, pace, now)
                             .into_iter()
                             .map(|t| (Line::Text(t), true)),
                     );
-                    extras_block(&mut lines, profiles, inline, l, cols, now);
+                    extras_block(&mut lines, profiles, inline, pace, l, cols, now);
                 }
                 if !apis.is_empty() {
                     if !profiles.is_empty() {
@@ -921,18 +938,26 @@ fn show(paths: &Paths, cfg: &Config, args: &UsageArgs, all_note: bool) -> Result
         // where a layout of it fits the terminal and is as roomy as the one
         // the table gets with the extras in a block under it; else the
         // block, so the extras never cost the table a wider bar or its
-        // UPDATED column (#178).
-        let fit = |inline: bool| {
-            let layout = ui::fit_layout(&LAYOUTS, |l| l.bar, |l| width(&lines(l, inline), false));
-            let fits = cols.is_none_or(|c| width(&lines(layout, inline), false) <= c);
+        // UPDATED column (#178). PACE (#180) joins them only where it
+        // fits too: it never pushes them out of the table.
+        let fit = |inline: bool, pace: bool| {
+            let layout = ui::fit_layout(
+                &LAYOUTS,
+                |l| l.bar,
+                |l| width(&lines(l, inline, pace), false),
+            );
+            let fits = cols.is_none_or(|c| width(&lines(layout, inline, pace), false) <= c);
             (layout, fits)
         };
-        let (block_layout, block_fits) = fit(false);
-        let (layout, inline) = match fit(true) {
-            (l, true) if !block_fits || l.as_roomy_as(block_layout) => (l, true),
-            _ => (block_layout, false),
-        };
-        let lines = lines(layout, inline);
+        let (block_layout, block_fits) = fit(false, false);
+        let (layout, inline, pace) = [(true, true), (true, false)]
+            .into_iter()
+            .find_map(|(inline, pace)| match fit(inline, pace) {
+                (l, true) if !block_fits || l.as_roomy_as(block_layout) => Some((l, inline, pace)),
+                _ => None,
+            })
+            .unwrap_or((block_layout, false, false));
+        let lines = lines(layout, inline, pace);
         // A heading's rule spans the tables (API KEY blocks too), never
         // past the terminal.
         let tables = width(&lines, true);
@@ -1487,8 +1512,8 @@ fn login_cell(e: &Entry, now: DateTime<Utc>) -> String {
 /// One numbered row per profile under a header, laid out as `layout`:
 ///
 /// ```text
-/// # PROFILE    LAST ACTIVE  LOGIN ENDS  5-HOUR          RESETS IN                  WEEKLY          RESETS IN                 UPDATED
-/// 1 default ★  2h ago       27d 3h      ████░░░░░░ 42%  2h 14m (Sat Oct 10 16:00)  ██░░░░░░░░ 18%  3d 4h (Wed Oct 14 00:00)  12m ago
+/// # PROFILE    LAST ACTIVE  LOGIN ENDS  5-HOUR          RESETS IN                  WEEKLY          RESETS IN                 PACE         UPDATED
+/// 1 default ★  2h ago       27d 3h      ████░░░░░░ 42%  2h 14m (Sat Oct 10 16:00)  ██░░░░░░░░ 18%  3d 4h (Wed Oct 14 00:00)  ~67% unused  12m ago
 /// 2 lab        unknown      unknown     — (no usage cached; run /usage)
 /// ```
 ///
@@ -1499,7 +1524,8 @@ fn login_cell(e: &Entry, now: DateTime<Utc>) -> String {
 /// one, typically) shows them too. Between WEEKLY and its RESETS IN come what a
 /// live lookup found beside the two windows ([`ExtraColumns`]): a column
 /// per weekly limit on a single model (FABLE) and CREDITS, when any row has
-/// them. UPDATED, the age of usage read from the statusline cache (and of
+/// them; PACE, each account's weekly pace (#180), after the RESETS IN
+/// columns when any row has one. UPDATED, the age of usage read from the statusline cache (and of
 /// extras saved by `mcc usage --all`, when it differs), is there only for
 /// cached usage, and only when `layout` keeps it. A profile without usage
 /// has its reason in place of the usage columns.
@@ -1508,6 +1534,7 @@ fn render(
     layout: Layout,
     show_email: bool,
     inline: bool,
+    pace: bool,
     now: DateTime<Utc>,
 ) -> Vec<String> {
     let profile_head = super::list::indexed("PROFILE", None, entries.len());
@@ -1525,7 +1552,7 @@ fn render(
     // The weekly window's RESETS IN comes after the extras (FABLE, CREDITS),
     // so the weekly percentages sit side by side.
     let extras = if inline {
-        ExtraColumns::of(entries)
+        ExtraColumns::of(entries, pace)
     } else {
         ExtraColumns::none()
     };
@@ -1605,10 +1632,14 @@ struct ExtraColumns {
     /// Each model's printable name, and whether it has its own RESETS IN.
     models: Vec<(String, bool)>,
     credits: bool,
+    /// PACE, the weekly pace (#180), when any row has one: last, after
+    /// the RESETS IN columns.
+    pace: bool,
 }
 
 impl ExtraColumns {
-    fn of(entries: &[Entry]) -> Self {
+    /// The columns `entries` need, PACE only where `pace` lets it in.
+    fn of(entries: &[Entry], pace: bool) -> Self {
         let mut models: Vec<(String, bool)> = Vec::new();
         // A row without usage has its reason across these columns.
         for e in entries.iter().filter(|e| e.usage.status == Status::Ok) {
@@ -1625,7 +1656,15 @@ impl ExtraColumns {
         let credits = entries
             .iter()
             .any(|e| e.usage.status == Status::Ok && shown_credits(e).is_some());
-        Self { models, credits }
+        let pace = pace
+            && entries
+                .iter()
+                .any(|e| e.usage.status == Status::Ok && e.pacing.is_some());
+        Self {
+            models,
+            credits,
+            pace,
+        }
     }
 
     /// No such columns: they go in [`render_extras`]'s block instead.
@@ -1633,28 +1672,32 @@ impl ExtraColumns {
         Self {
             models: Vec::new(),
             credits: false,
+            pace: false,
         }
     }
 
     /// The headers before the weekly window's RESETS IN (each model's limit,
-    /// CREDITS), and after it (each model's own RESETS IN).
+    /// CREDITS), and after it (each model's own RESETS IN, then PACE).
     fn headers(&self) -> (Vec<String>, Vec<String>) {
         let mut before: Vec<String> = self.models.iter().map(|(n, _)| n.to_uppercase()).collect();
         if self.credits {
             before.push("CREDITS".into());
         }
-        let after = self
+        let mut after: Vec<String> = self
             .models
             .iter()
             .filter(|(_, own)| *own)
             .map(|(n, _)| format!("{} RESETS IN", n.to_uppercase()))
             .collect();
+        if self.pace {
+            after.push("PACE".into());
+        }
         (before, after)
     }
 
     /// `e`'s cells under [`Self::headers`], before and after the weekly
-    /// window's RESETS IN: "—" where it has no such limit or no credits to
-    /// show.
+    /// window's RESETS IN: "—" where it has no such limit, no credits to
+    /// show or no pace.
     fn cells(&self, e: &Entry, layout: Layout, now: DateTime<Utc>) -> (Vec<String>, Vec<String>) {
         let (mut before, mut after) = (Vec::new(), Vec::new());
         for (name, own) in &self.models {
@@ -1676,6 +1719,9 @@ impl ExtraColumns {
         }
         if self.credits {
             before.push(shown_credits(e).map_or_else(|| "—".into(), usage::Credits::text));
+        }
+        if self.pace {
+            after.push(pace_cell(e));
         }
         (before, after)
     }
@@ -1911,11 +1957,13 @@ fn render_devin(e: &Entry, after: usize, layout: Layout, now: DateTime<Utc>) -> 
 /// [`render_extras`]'s block, after a blank line, when it has rows. With
 /// the extras `inline` (columns of the profiles' table), only for the rows
 /// without usage: their reason spans the table's usage cells, so their
-/// saved extras would otherwise not show at all (#178).
+/// saved extras would otherwise not show at all (#178). Then, unless
+/// `pace` (PACE is a column of the table), [`render_pace`]'s block.
 fn extras_block(
     lines: &mut Vec<(Line, bool)>,
     entries: &[Entry],
     inline: bool,
+    pace: bool,
     l: Layout,
     cols: Option<usize>,
     now: DateTime<Utc>,
@@ -1924,10 +1972,37 @@ fn extras_block(
         .iter()
         .filter(|e| !inline || e.usage.status != Status::Ok);
     let block = render_extras(rows, l, cols, now);
-    if !block.is_empty() {
-        lines.push((Line::Text(String::new()), false));
-        lines.extend(block.into_iter().map(|t| (Line::Text(t), true)));
+    let pace = if pace {
+        Vec::new()
+    } else {
+        render_pace(entries)
+    };
+    for block in [block, pace] {
+        if !block.is_empty() {
+            lines.push((Line::Text(String::new()), false));
+            lines.extend(block.into_iter().map(|t| (Line::Text(t), true)));
+        }
     }
+}
+
+/// Where the profiles' table leaves its PACE column to fit the terminal
+/// (with the other extras, [`ExtraColumns`]), the block under it for each
+/// account's weekly pace (#180). Empty when no profile has one.
+///
+/// ```text
+/// PROFILE  PACE
+/// work     ~47% unused
+/// ```
+fn render_pace(entries: &[Entry]) -> Vec<String> {
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .filter(|e| e.pacing.is_some())
+        .map(|e| vec![e.name.clone(), pace_cell(e)])
+        .collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    lay_out(&["PROFILE", "PACE"], &rows)
 }
 
 /// Which block a row goes in: Claude subscription profiles (the table),
@@ -1997,6 +2072,27 @@ fn lay_out(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
     std::iter::once(style(fmt_row(&head)).bold().to_string())
         .chain(rows.iter().map(|r| fmt_row(r)))
         .collect()
+}
+
+/// A Claude subscription row's weekly pace ([`usage::weekly_pace`]) as of
+/// when its numbers were measured: the cache's `updated_at`, else `now` for
+/// a live lookup. `None` without usage or a weekly window, and for Devin
+/// (whose week may be counted otherwise) and API-key rows.
+fn pace_of(e: &Entry, now: DateTime<Utc>) -> Option<usage::Pace> {
+    if e.provider != Provider::Claude || e.auth.is_some() || e.usage.status != Status::Ok {
+        return None;
+    }
+    usage::weekly_pace(e.usage.weekly.as_ref()?, e.usage.updated_at.unwrap_or(now))
+}
+
+/// The PACE cell: "on pace", or about how much of the weekly allowance
+/// would go unused at this rate, "~47% unused"; "—" when not known.
+fn pace_cell(e: &Entry) -> String {
+    match e.pacing {
+        Some(p) if p.on_pace => "on pace".into(),
+        Some(p) => format!("~{}% unused", p.unused_percent),
+        None => "—".into(),
+    }
 }
 
 /// The two cells for one window: "████░░░░░░ 42%" and
@@ -2080,6 +2176,7 @@ mod tests {
             measured_by: None,
             auth: None,
             local_reason: None,
+            pacing: None,
             config_dir: PathBuf::new(),
             budget_usd: None,
         }
@@ -2284,7 +2381,7 @@ mod tests {
             entry("none", None, with(None, fresh)),
         ];
         let cut = |l: &String| plain(l);
-        let lines: Vec<String> = render(&entries, LAYOUTS[1], false, true, now)
+        let lines: Vec<String> = render(&entries, LAYOUTS[1], false, true, false, now)
             .iter()
             .map(cut)
             .collect();
@@ -2312,7 +2409,7 @@ mod tests {
         assert_eq!(lines.len(), 4, "a single table: {lines:?}");
 
         // No extras anywhere: the table is as before.
-        let bare: Vec<String> = render(&entries[2..], LAYOUTS[1], false, true, now)
+        let bare: Vec<String> = render(&entries[2..], LAYOUTS[1], false, true, false, now)
             .iter()
             .map(cut)
             .collect();
@@ -2332,7 +2429,14 @@ mod tests {
             }],
             credits: None,
         });
-        let odd_lines = render(std::slice::from_ref(&odd), LAYOUTS[1], false, true, now);
+        let odd_lines = render(
+            std::slice::from_ref(&odd),
+            LAYOUTS[1],
+            false,
+            true,
+            false,
+            now,
+        );
         let head = plain(&odd_lines[0]);
         assert!(
             head.ends_with("FA[2JBLE       RESETS IN  FA[2JBLE RESETS IN"),
@@ -2418,7 +2522,7 @@ mod tests {
         let entries = [idle, busy];
         let block = |inline: bool| -> Vec<String> {
             let mut lines = Vec::new();
-            extras_block(&mut lines, &entries, inline, LAYOUTS[1], None, now);
+            extras_block(&mut lines, &entries, inline, inline, LAYOUTS[1], None, now);
             lines
                 .iter()
                 .filter_map(|(l, _)| match l {
@@ -2443,7 +2547,7 @@ mod tests {
         assert!(both.iter().any(|l| l.starts_with("work")), "{both:?}");
         assert!(both.iter().any(|l| l.starts_with("seat")), "{both:?}");
         // And the table gives the row without usage no extras columns.
-        let table: Vec<String> = render(&entries, LAYOUTS[1], false, true, now)
+        let table: Vec<String> = render(&entries, LAYOUTS[1], false, true, false, now)
             .iter()
             .map(|l| plain(l))
             .collect();
@@ -2565,7 +2669,7 @@ mod tests {
             ]
         );
         // The table itself then has no extras columns.
-        let table: Vec<String> = render(&entries, LAYOUTS[1], false, false, now)
+        let table: Vec<String> = render(&entries, LAYOUTS[1], false, false, false, now)
             .iter()
             .map(|l| plain(l))
             .collect();
@@ -2650,7 +2754,7 @@ mod tests {
         entries[0].last_activity = Some(at("2026-10-10T09:30:00Z"));
         entries[0].login_expires_at = Some(at("2026-11-06T15:00:00Z"));
         let lines = |email| -> Vec<String> {
-            render(&entries, LAYOUTS[1], email, true, now)
+            render(&entries, LAYOUTS[1], email, true, false, now)
                 .iter()
                 .map(|l| plain(l))
                 .collect()
@@ -2672,7 +2776,7 @@ mod tests {
             ]
         );
         // With no usage at all, the leading columns still line up.
-        let lines: Vec<String> = render(&entries[1..], LAYOUTS[0], true, true, now)
+        let lines: Vec<String> = render(&entries[1..], LAYOUTS[0], true, true, false, now)
             .iter()
             .map(|l| plain(l))
             .collect();
@@ -2687,7 +2791,7 @@ mod tests {
         both.extend(entries.into_iter().skip(1));
         // A login past its deadline says so.
         both[0].login_expires_at = Some(at("2026-10-10T11:00:00Z"));
-        let lines: Vec<String> = render(&both, LAYOUTS[0], false, true, now)
+        let lines: Vec<String> = render(&both, LAYOUTS[0], false, true, false, now)
             .iter()
             .map(|l| plain(l))
             .collect();
@@ -2705,13 +2809,108 @@ mod tests {
             None,
             Usage::unavailable(Reason::NoData).with_source(usage::Source::Cache),
         )];
-        let lines: Vec<String> = render(&none, LAYOUTS[0], false, true, now)
+        let lines: Vec<String> = render(&none, LAYOUTS[0], false, true, false, now)
             .iter()
             .map(|l| plain(l))
             .collect();
         assert_eq!(
             lines[1],
             "1 idle     unknown      unknown     — (no usage cached; run /usage)"
+        );
+    }
+
+    #[test]
+    fn each_rows_pace_is_its_own_and_shows_in_the_table() {
+        // #180: 2 days of the week left, 5 gone.
+        let now = at("2026-10-10T12:00:00Z");
+        let reset = at("2026-10-12T12:00:00Z");
+        let weekly = |percent: f64| {
+            Usage::ok(
+                None,
+                Some(Window {
+                    percent,
+                    resets_at: Some(reset),
+                }),
+            )
+        };
+        let paced = |mut entries: Vec<Entry>| {
+            for e in &mut entries {
+                e.pacing = pace_of(e, now);
+            }
+            entries
+        };
+        let row = |entries: &[Entry], name: &str| {
+            render(entries, LAYOUTS[1], false, true, true, now)
+                .into_iter()
+                .map(|l| plain(&l))
+                .find(|l| l.split_whitespace().nth(1) == Some(name))
+                .unwrap()
+        };
+        // 38% in 5 days is 53.2% in 7: about 47% left unused.
+        let a = || entry("a", None, weekly(38.0));
+        let both = paced(vec![a(), entry("b", None, weekly(90.0))]);
+        assert!(row(&both, "a").ends_with("~47% unused"), "{both:?}");
+        assert!(row(&both, "b").ends_with("on pace"), "{both:?}");
+        // Another account's numbers change nothing of this one's.
+        let other = paced(vec![a(), entry("b", None, weekly(0.0))]);
+        assert_eq!(other[0].pacing, both[0].pacing);
+        assert!(row(&other, "a").ends_with("~47% unused"));
+        assert!(row(&other, "b").ends_with("~100% unused"));
+        let alone = paced(vec![a()]);
+        assert_eq!(alone[0].pacing, both[0].pacing);
+
+        // Cached numbers are projected from when they were measured, a day
+        // ago with 3 days left: as above, not from `now` (which would read
+        // 38% in 6 days, 56% unused).
+        let mut cached = entry("c", None, weekly(38.0));
+        cached.usage.weekly.as_mut().unwrap().resets_at = Some(at("2026-10-11T12:00:00Z"));
+        cached.usage.updated_at = Some(at("2026-10-09T12:00:00Z"));
+        assert_eq!(
+            pace_of(&cached, now),
+            Some(usage::Pace {
+                on_pace: false,
+                unused_percent: 47
+            })
+        );
+
+        // No pace where it can't be told, nor for Devin or an API key.
+        let none = [
+            entry("x", None, Usage::ok(None, None)),
+            entry("x", None, Usage::unavailable(Reason::NoData)),
+            entry(
+                "x",
+                None,
+                Usage::ok(
+                    None,
+                    Some(Window {
+                        percent: 38.0,
+                        resets_at: None,
+                    }),
+                ),
+            ),
+            Entry::devin(weekly(38.0)),
+            Entry {
+                auth: Some(AuthKind::ApiKey),
+                ..entry("x", None, weekly(38.0))
+            },
+        ];
+        for e in &none {
+            assert_eq!(pace_of(e, now), None, "{e:?}");
+        }
+        // Where no row has a pace, no PACE column.
+        let unpaced = paced(vec![entry("x", None, Usage::ok(None, None))]);
+        let header = plain(&render(&unpaced, LAYOUTS[1], false, true, true, now)[0]);
+        assert!(!header.contains("PACE"), "{header}");
+        // Where PACE doesn't fit the table (with or without the other
+        // extras), it goes in its own block instead.
+        for inline in [true, false] {
+            let header = plain(&render(&both, LAYOUTS[1], false, inline, false, now)[0]);
+            assert!(!header.contains("PACE"), "{header}");
+        }
+        let block: Vec<String> = render_pace(&both).iter().map(|l| plain(l)).collect();
+        assert_eq!(
+            block,
+            ["PROFILE  PACE", "a        ~47% unused", "b        on pace"]
         );
     }
 
