@@ -646,6 +646,162 @@ fn model_limits_are_columns_of_the_table_unless_too_narrow() {
     assert_no_token_lookup(&sb, &stub);
 }
 
+/// Save `profile`'s extras as `mcc usage --all` does, 2 hours ago:
+/// `models` (each resetting with the weekly window) and `credits`.
+fn save_extras(
+    sb: &common::Sandbox,
+    profile: &str,
+    models: serde_json::Value,
+    credits: serde_json::Value,
+) {
+    let now = chrono::Utc::now();
+    let at = |s: i64| {
+        (now + chrono::Duration::seconds(s)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    };
+    let models: Vec<serde_json::Value> = models
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let mut m = m.clone();
+            m["resets_at"] = at(3 * 86400 + 4 * 3600).into();
+            m
+        })
+        .collect();
+    sb.write(
+        &format!(".mcc/state/{profile}/usage-extras.json"),
+        &serde_json::json!({
+            "updated_at": at(-2 * 3600),
+            "models": models,
+            "credits": credits,
+        })
+        .to_string(),
+    );
+}
+
+/// The width of the bar before `42%` on default's row, 0 without one.
+fn five_hour_bar(out: &str) -> usize {
+    let row = out
+        .lines()
+        .find(|l| l.contains(" default "))
+        .unwrap_or_default();
+    regex::Regex::new(r"([█░]+) 42%")
+        .unwrap()
+        .captures(row)
+        .map_or(0, |c| c[1].chars().count())
+}
+
+#[test]
+fn model_limits_never_cost_the_table_its_bars_or_updated() {
+    // The same profiles with and without default's saved Fable limit: at
+    // every width, the table with it keeps the bar and UPDATED column the
+    // table without it has; past that, the limit goes in the block (#178).
+    let plain = cache_sandbox();
+    let sb = cache_sandbox();
+    save_extras(
+        &sb,
+        "default",
+        serde_json::json!([{"model": "Fable", "percent": 31.0}]),
+        serde_json::Value::Null,
+    );
+    let stub = usage_stub();
+    let run = |sb: &common::Sandbox, cols: &str| {
+        stdout_of(
+            sb.mcc()
+                .env("MCC_USAGE_URL", &stub.url)
+                .env("COLUMNS", cols)
+                .arg("usage"),
+        )
+    };
+    for cols in ["80", "90", "95", "100", "105", "110", "120", "500"] {
+        let (without, with) = (run(&plain, cols), run(&sb, cols));
+        let has_updated = |out: &str| out.lines().next().unwrap_or_default().contains("UPDATED");
+        assert!(five_hour_bar(&without) > 0, "{cols} columns: {without}");
+        assert!(
+            five_hour_bar(&with) >= five_hour_bar(&without),
+            "{cols} columns, a narrower bar:\n{with}\nthan:\n{without}"
+        );
+        assert!(
+            has_updated(&with) || !has_updated(&without),
+            "{cols} columns, UPDATED dropped:\n{with}\nthan:\n{without}"
+        );
+        // Either way, the limit shows: in the table or in the block.
+        assert!(with.contains("31%"), "{cols} columns: {with}");
+    }
+    // 95 columns: FABLE would cost the table its 10-cell bars and UPDATED,
+    // so the limit goes in the block under it.
+    let mid = run(&sb, "95");
+    let header = mid.lines().next().unwrap_or_default();
+    assert!(!header.contains("FABLE"), "{mid}");
+    assert_match(r"(?m)^# PROFILE .* WEEKLY\s+RESETS IN\s+UPDATED$", &mid);
+    assert_match(r"(?m)^default\s+Fable\s+[█░]+ 31%\s+3d 4h\s+2h ago$", &mid);
+    for line in mid.lines() {
+        assert!(console::measure_text_width(line) <= 95, "{line}");
+    }
+    assert_no_token_lookup(&sb, &stub);
+}
+
+#[test]
+fn saved_credits_of_a_row_without_usage_stay_in_the_block() {
+    // lab has no usage cached but credits saved by `mcc usage --all`;
+    // default's Fable limit and work's credits are columns of the wide
+    // table. lab's reason spans the table's usage cells, so its credits go
+    // under the table instead (#178).
+    let sb = cache_sandbox();
+    save_extras(
+        &sb,
+        "default",
+        serde_json::json!([{"model": "Fable", "percent": 31.0}]),
+        serde_json::Value::Null,
+    );
+    let usd =
+        |minor: i64| serde_json::json!({"amount_minor": minor, "currency": "USD", "exponent": 2});
+    save_extras(
+        &sb,
+        "lab",
+        serde_json::json!([]),
+        serde_json::json!({"enabled": true, "used": usd(320), "limit": usd(5000), "balance": null}),
+    );
+    save_extras(
+        &sb,
+        "work",
+        serde_json::json!([]),
+        serde_json::json!({"enabled": true, "used": usd(1200), "limit": null, "balance": null}),
+    );
+    let stub = usage_stub();
+    let out = stdout_of(
+        sb.mcc()
+            .env("MCC_USAGE_URL", &stub.url)
+            .env("COLUMNS", "500")
+            .arg("usage"),
+    );
+    assert_match(
+        r"(?m)^# PROFILE .* WEEKLY\s+FABLE\s+CREDITS\s+RESETS IN\s+UPDATED$",
+        &out,
+    );
+    // Credits and no model limit: "credits" names the saved age.
+    assert_match(
+        r"(?m)^\d+ work .* 64%  —\s+\$12\.00 used\s+3d 4h .*  1h ago, credits 2h ago$",
+        &out,
+    );
+    assert_match(
+        r"(?m)^\d+ lab        unknown      unknown     — \(no usage cached; run /usage\)$",
+        &out,
+    );
+    assert_match(
+        r"(?m)^PROFILE\s+MODEL\s+WEEKLY\s+RESETS IN\s+CREDITS\s+UPDATED$",
+        &out,
+    );
+    assert_match(r"(?m)^lab\s+—\s+\$3\.20 of \$50\.00 used\s+2h ago$", &out);
+    // default's and work's extras are in the table only, not again below.
+    assert!(
+        !out.lines()
+            .any(|l| l.starts_with("default ") || l.starts_with("work ")),
+        "{out}"
+    );
+    assert_no_token_lookup(&sb, &stub);
+}
+
 #[test]
 fn cached_usage_past_its_reset_is_obsolete() {
     let sb = cache_sandbox();
