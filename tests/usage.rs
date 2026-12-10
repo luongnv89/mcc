@@ -8,6 +8,11 @@ use predicates::prelude::*;
 /// "(Sat Oct 10 16:00)": the reset time in local time.
 const LOCAL_TIME: &str = r"\([A-Z][a-z]{2} [A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}\)";
 
+/// A PACE cell short of the allowance (#180): "~67% unused". The fixtures'
+/// numbers are relative to the real clock, so the exact figure is left to
+/// the unit tests.
+const UNUSED: &str = r"~\d+% unused";
+
 fn assert_match(re: &str, text: &str) {
     assert!(
         regex::Regex::new(re).unwrap().is_match(text),
@@ -53,13 +58,13 @@ fn usage_shows_every_profile_as_a_table() {
     let gap = resets_width - "RESETS IN".len() + 2;
     assert_match(
         &format!(
-            r"(?m)^# PROFILE    LAST ACTIVE  LOGIN ENDS  5-HOUR          RESETS IN {{{gap}}}WEEKLY          RESETS IN$"
+            r"(?m)^# PROFILE    LAST ACTIVE  LOGIN ENDS  5-HOUR          RESETS IN {{{gap}}}WEEKLY          RESETS IN\s+PACE$"
         ),
         &out,
     );
     assert_match(
         &format!(
-            r"(?m)^\d+ default ★  just now     unknown     ████░░░░░░ 42%  2h 14m {LOCAL_TIME}  ██░░░░░░░░ 18%  3d 4h {LOCAL_TIME}$"
+            r"(?m)^\d+ default ★  just now     unknown     ████░░░░░░ 42%  2h 14m {LOCAL_TIME}  ██░░░░░░░░ 18%  3d 4h {LOCAL_TIME}  {UNUSED}$"
         ),
         &out,
     );
@@ -69,7 +74,7 @@ fn usage_shows_every_profile_as_a_table() {
     );
     assert_match(
         &format!(
-            r"(?m)^\d+ work       unknown      unknown     █░░░░░░░░░ 7%   2h 14m {LOCAL_TIME}  ██████░░░░ 64%  3d 4h {LOCAL_TIME}$"
+            r"(?m)^\d+ work       unknown      unknown     █░░░░░░░░░ 7%   2h 14m {LOCAL_TIME}  ██████░░░░ 64%  3d 4h {LOCAL_TIME}  on pace$"
         ),
         &out,
     );
@@ -259,8 +264,8 @@ fn usage_json_has_the_same_information() {
         .keys()
         .map(String::as_str)
         .collect();
-    // Schema 1 only gains fields (#100 added four, #104 one more, #124 the
-    // last one).
+    // Schema 1 only gains fields (#100 added four, #104 one more, #124
+    // another, #180 `pacing` where it is known).
     assert_eq!(
         keys,
         [
@@ -274,7 +279,8 @@ fn usage_json_has_the_same_information() {
             "login_expires_source",
             "login_warning",
             "is_global_default",
-            "provider"
+            "provider",
+            "pacing"
         ]
     );
     let d = by_name(&arr, "default");
@@ -498,16 +504,16 @@ fn usage_reads_the_statusline_cache_by_default() {
         .success();
     let out = String::from_utf8(o.get_output().stdout.clone()).unwrap();
     let err = String::from_utf8(o.get_output().stderr.clone()).unwrap();
-    assert_match(r"(?m)^# PROFILE .* RESETS IN\s+UPDATED$", &out);
+    assert_match(r"(?m)^# PROFILE .* RESETS IN\s+PACE\s+UPDATED$", &out);
     assert_match(
         &format!(
-            r"(?m)^\d+ default ★  just now     unknown     ████░░░░░░ 42%  2h 14m {LOCAL_TIME}  ██░░░░░░░░ 18%  3d 4h {LOCAL_TIME}  12m ago$"
+            r"(?m)^\d+ default ★  just now     unknown     ████░░░░░░ 42%  2h 14m {LOCAL_TIME}  ██░░░░░░░░ 18%  3d 4h {LOCAL_TIME}  {UNUSED}  12m ago$"
         ),
         &out,
     );
     assert_match(
         &format!(
-            r"(?m)^\d+ work       unknown      unknown     —\s+██████░░░░ 64%  3d 4h {LOCAL_TIME}  1h ago$"
+            r"(?m)^\d+ work       unknown      unknown     —\s+██████░░░░ 64%  3d 4h {LOCAL_TIME}  on pace\s+1h ago$"
         ),
         &out,
     );
@@ -607,14 +613,19 @@ fn model_limits_are_columns_of_the_table_unless_too_narrow() {
     // RESETS IN of its own, and the saved limit's age beside the usage's.
     let wide = run("500");
     assert_match(
-        r"(?m)^# PROFILE .* WEEKLY\s+FABLE\s+RESETS IN\s+UPDATED$",
+        r"(?m)^# PROFILE .* WEEKLY\s+FABLE\s+RESETS IN\s+PACE\s+UPDATED$",
         &wide,
     );
     assert_match(
-        r"(?m)^\d+ default ★ .* 18%\s+███░░░░░░░ 31%\s+3d 4h .*  12m ago, Fable 2h ago$",
+        &format!(
+            r"(?m)^\d+ default ★ .* 18%\s+███░░░░░░░ 31%\s+3d 4h .*  {UNUSED}  12m ago, Fable 2h ago$"
+        ),
         &wide,
     );
-    assert_match(r"(?m)^\d+ work .* 64%  —\s+3d 4h .*  1h ago$", &wide);
+    assert_match(
+        r"(?m)^\d+ work .* 64%  —\s+3d 4h .*  on pace\s+1h ago$",
+        &wide,
+    );
     assert!(!wide.contains("MODEL"), "{wide}");
     // 80 columns: the table fits without them, and they go under it.
     let narrow = run("80");
@@ -776,12 +787,12 @@ fn saved_credits_of_a_row_without_usage_stay_in_the_block() {
             .arg("usage"),
     );
     assert_match(
-        r"(?m)^# PROFILE .* WEEKLY\s+FABLE\s+CREDITS\s+RESETS IN\s+UPDATED$",
+        r"(?m)^# PROFILE .* WEEKLY\s+FABLE\s+CREDITS\s+RESETS IN\s+PACE\s+UPDATED$",
         &out,
     );
     // Credits and no model limit: "credits" names the saved age.
     assert_match(
-        r"(?m)^\d+ work .* 64%  —\s+\$12\.00 used\s+3d 4h .*  1h ago, credits 2h ago$",
+        r"(?m)^\d+ work .* 64%  —\s+\$12\.00 used\s+3d 4h .*  on pace\s+1h ago, credits 2h ago$",
         &out,
     );
     assert_match(
@@ -800,6 +811,152 @@ fn saved_credits_of_a_row_without_usage_stay_in_the_block() {
         "{out}"
     );
     assert_no_token_lookup(&sb, &stub);
+}
+
+/// cache_sandbox, plus `lab`'s weekly usage cached without a reset time
+/// and `new`'s a week whose first hour has just gone (#180).
+fn pace_sandbox() -> common::Sandbox {
+    let sb = cache_sandbox();
+    common::with_profile(&sb, "new", "--fresh");
+    sb.write(
+        ".mcc/state/lab/usage.json",
+        &serde_json::json!({
+            "profile": "lab",
+            "updated_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "five_hour": null,
+            "seven_day": {"used_percentage": 30.0, "resets_at": null},
+        })
+        .to_string(),
+    );
+    common::seed_usage_cache(&sb, "new", None, Some((2.0, 7 * 86400 - 3600)), 60);
+    sb
+}
+
+#[test]
+fn usage_shows_each_accounts_weekly_pace_where_it_is_known() {
+    let sb = pace_sandbox();
+    let stub = usage_stub();
+    let out = stdout_of(sb.mcc().env("MCC_USAGE_URL", &stub.url).arg("usage"));
+    assert_match(r"(?m)^# PROFILE .* RESETS IN\s+PACE\s+UPDATED$", &out);
+    // default has used 18% with 4 of its 7 days gone: well short.
+    assert_match(
+        &format!(r"(?m)^\d+ default ★ .* 18%  3d 4h {LOCAL_TIME}\s+{UNUSED}  12m ago$"),
+        &out,
+    );
+    assert_match(
+        &format!(r"(?m)^\d+ work .* 64%  3d 4h {LOCAL_TIME}\s+on pace\s+1h ago$"),
+        &out,
+    );
+    // No reset time, or too little of the week gone to tell: no guess.
+    assert_match(r"(?m)^\d+ lab .* 30%\s+—\s+just now$", &out);
+    assert_match(
+        &format!(r"(?m)^\d+ new .* 2%\s+6d 23h {LOCAL_TIME}  —\s+1m ago$"),
+        &out,
+    );
+
+    for flag in ["--json", "--json-v2"] {
+        let doc = json(stdout_of(sb.mcc().args(["usage", flag])).as_bytes());
+        let arr = doc
+            .get("profiles")
+            .unwrap_or(&doc)
+            .as_array()
+            .unwrap()
+            .clone();
+        let d = &by_name(&arr, "default")["pacing"];
+        assert_eq!(d["on_pace"], false, "{flag}: {d}");
+        let unused = d["unused_percent"].as_u64().unwrap();
+        assert!((1..100).contains(&unused), "{flag}: {d}");
+        assert_eq!(
+            by_name(&arr, "work")["pacing"],
+            serde_json::json!({"on_pace": true, "unused_percent": 0}),
+            "{flag}"
+        );
+        for name in ["lab", "new"] {
+            let p = by_name(&arr, name);
+            assert_eq!(p["usage"]["status"], "ok", "{flag}: {p}");
+            assert!(p.get("pacing").is_none(), "{flag}: {p}");
+        }
+    }
+    assert_no_token_lookup(&sb, &stub);
+}
+
+#[test]
+fn weekly_pace_stays_visible_at_80_columns() {
+    // At 80 columns the table can't keep its bars with a PACE column, so
+    // the pace goes in a block under it (#180), as the model limits do.
+    let sb = pace_sandbox();
+    let stub = usage_stub();
+    for cols in ["80", "76"] {
+        let out = stdout_of(
+            sb.mcc()
+                .env("MCC_USAGE_URL", &stub.url)
+                .env("COLUMNS", cols)
+                .arg("usage"),
+        );
+        for line in out.lines() {
+            assert!(
+                console::measure_text_width(line) <= cols.parse().unwrap(),
+                "{cols} columns: {line}"
+            );
+        }
+        let header = out.lines().next().unwrap_or_default();
+        assert!(!header.contains("PACE"), "{out}");
+        assert_match(r"(?m)^PROFILE\s+PACE$", &out);
+        assert_match(&format!(r"(?m)^default\s+{UNUSED}$"), &out);
+        assert_match(r"(?m)^work\s+on pace$", &out);
+        assert!(
+            !out.lines()
+                .any(|l| l.starts_with("lab ") || l.starts_with("new ")),
+            "{out}"
+        );
+    }
+    // The block costs the table nothing: at 80 columns it keeps a bar.
+    let out = stdout_of(
+        sb.mcc()
+            .env("MCC_USAGE_URL", &stub.url)
+            .env("COLUMNS", "80")
+            .arg("usage"),
+    );
+    assert!(five_hour_bar(&out) > 0, "{out}");
+}
+
+#[test]
+fn weekly_pace_never_pushes_model_limits_out_of_the_table() {
+    // 135 columns fit the table with FABLE (#176) but not with PACE too:
+    // FABLE stays a column and the pace goes in its block (#180).
+    let sb = cache_sandbox();
+    save_extras(
+        &sb,
+        "default",
+        serde_json::json!([{"model": "Fable", "percent": 31.0}]),
+        serde_json::Value::Null,
+    );
+    let stub = usage_stub();
+    let run = |cols: &str| {
+        stdout_of(
+            sb.mcc()
+                .env("MCC_USAGE_URL", &stub.url)
+                .env("COLUMNS", cols)
+                .arg("usage"),
+        )
+    };
+    let out = run("135");
+    assert_match(
+        r"(?m)^# PROFILE .* WEEKLY\s+FABLE\s+RESETS IN\s+UPDATED$",
+        &out,
+    );
+    assert_match(r"(?m)^PROFILE\s+PACE$", &out);
+    assert_match(&format!(r"(?m)^default\s+{UNUSED}$"), &out);
+    for line in out.lines() {
+        assert!(console::measure_text_width(line) <= 135, "{line}");
+    }
+    // Wide enough for both: one table, no block.
+    let wide = run("500");
+    assert_match(
+        r"(?m)^# PROFILE .* FABLE\s+RESETS IN\s+PACE\s+UPDATED$",
+        &wide,
+    );
+    assert!(!wide.contains("\nPROFILE"), "{wide}");
 }
 
 #[test]
@@ -1062,13 +1219,13 @@ fn usage_all_looks_every_account_up_live_with_a_risk_notice() {
     assert!(!out.contains("UPDATED"), "{out}");
     assert_match(
         &format!(
-            r"(?m)^\d+ default ★  just now     unknown     ████░░░░░░ 42%  2h 14m {LOCAL_TIME}  ██░░░░░░░░ 18%  3d 4h {LOCAL_TIME}$"
+            r"(?m)^\d+ default ★  just now     unknown     ████░░░░░░ 42%  2h 14m {LOCAL_TIME}  ██░░░░░░░░ 18%  3d 4h {LOCAL_TIME}  {UNUSED}$"
         ),
         &out,
     );
     assert_match(
         &format!(
-            r"(?m)^\d+ work       unknown      unknown     █░░░░░░░░░ 7%   2h 14m {LOCAL_TIME}  ██████░░░░ 64%  3d 4h {LOCAL_TIME}$"
+            r"(?m)^\d+ work       unknown      unknown     █░░░░░░░░░ 7%   2h 14m {LOCAL_TIME}  ██████░░░░ 64%  3d 4h {LOCAL_TIME}  on pace$"
         ),
         &out,
     );
@@ -1107,22 +1264,22 @@ fn usage_all_saves_what_it_finds_for_the_next_plain_usage() {
     let out = stdout_of(sb.mcc().env("MCC_USAGE_URL", &stub.url).arg("usage"));
     // The weekly resets are 1 and 3 days away, whose dates can differ in
     // width ("Sun Nov 8", "Tue Nov 10"), so the gap before UPDATED varies.
-    assert_match(r"(?m)^# PROFILE .* RESETS IN\s+UPDATED$", &out);
+    assert_match(r"(?m)^# PROFILE .* RESETS IN\s+PACE\s+UPDATED$", &out);
     assert_match(
         &format!(
-            r"(?m)^\d+ default ★  just now     unknown     ████░░░░░░ 42%  2h 14m {LOCAL_TIME}  ██░░░░░░░░ 18%  3d 4h {LOCAL_TIME}\s{{2,}}just now$"
+            r"(?m)^\d+ default ★  just now     unknown     ████░░░░░░ 42%  2h 14m {LOCAL_TIME}  ██░░░░░░░░ 18%  3d 4h {LOCAL_TIME}\s{{2,}}{UNUSED}  just now$"
         ),
         &out,
     );
     assert_match(
         &format!(
-            r"(?m)^\d+ work       unknown      unknown     █░░░░░░░░░ 7%   2h 14m {LOCAL_TIME}  ██████░░░░ 64%  3d 4h {LOCAL_TIME}\s{{2,}}just now$"
+            r"(?m)^\d+ work       unknown      unknown     █░░░░░░░░░ 7%   2h 14m {LOCAL_TIME}  ██████░░░░ 64%  3d 4h {LOCAL_TIME}\s{{2,}}on pace\s+just now$"
         ),
         &out,
     );
     assert_match(
         &format!(
-            r"(?m)^\d+ lab        unknown      unknown     —\s+█░░░░░░░░░ 12%  1d 0h {LOCAL_TIME}\s{{2,}}10m ago$"
+            r"(?m)^\d+ lab        unknown      unknown     —\s+█░░░░░░░░░ 12%  1d 0h {LOCAL_TIME}\s{{2,}}{UNUSED}  10m ago$"
         ),
         &out,
     );
@@ -1304,6 +1461,42 @@ fn usage_sort_orders_the_rows_as_asked() {
     ] {
         let out = stdout_of(sb.mcc().args(["usage", "--sort", order]));
         assert_eq!(row_order(&out), want, "--sort {order}\n{out}");
+    }
+}
+
+#[test]
+fn weekly_pace_never_changes_the_row_order() {
+    // #180: the same profiles and percentages with and without reset times
+    // (so with and without a pace) are in the same order, whatever the
+    // order asked for that doesn't read the reset times.
+    let paced = sort_sandbox();
+    let unpaced = sort_sandbox();
+    for name in ["default", "work"] {
+        let rel = format!(".mcc/state/{name}/usage.json");
+        let mut record = json(unpaced.read(&rel).as_bytes());
+        record["seven_day"]["resets_at"] = serde_json::Value::Null;
+        unpaced.write(&rel, &record.to_string());
+    }
+    let order = |sb: &common::Sandbox, args: &[&str]| {
+        let out = stdout_of(sb.mcc().args(args));
+        (row_order(&out), out)
+    };
+    for args in [
+        &["usage"][..],
+        &["usage", "--sort", "weekly"],
+        &["usage", "--sort", "five-hour"],
+        &["usage", "--sort", "name"],
+    ] {
+        let (with, out) = order(&paced, args);
+        assert!(out.contains("PACE"), "{out}");
+        let (without, bare) = order(&unpaced, args);
+        assert!(!bare.contains("PACE"), "{bare}");
+        assert_eq!(
+            with, without,
+            "{args:?}
+{out}
+{bare}"
+        );
     }
 }
 

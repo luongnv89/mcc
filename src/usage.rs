@@ -190,6 +190,50 @@ pub struct Window {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
+/// How long the weekly window lasts: [`weekly_pace`] reads where in it a
+/// sample falls from its reset time.
+pub const WEEK: chrono::Duration = chrono::Duration::days(7);
+
+/// How much of the weekly window must have passed before [`weekly_pace`]
+/// projects it: over the first hours, a little use (or none) would read as
+/// a pace far off what the week will bring.
+pub const PACE_MIN_ELAPSED: chrono::Duration = chrono::Duration::hours(6);
+
+/// Whether an account's weekly usage, at the rate it has gone so far this
+/// window, reaches the whole allowance by the reset (#180), and about how
+/// much of it would go unused if not. Its own numbers alone: never compared
+/// with another account's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pace {
+    /// At this rate, the weekly allowance is all used by the reset.
+    pub on_pace: bool,
+    /// Of the weekly allowance, the percent left unused at the reset at
+    /// this rate (rounded; 0 when on pace).
+    pub unused_percent: u8,
+}
+
+/// `w`'s pace as of `as_of` (when its percent was measured): the rate of
+/// use since the window started (its reset less [`WEEK`]) carried on to
+/// the reset. `None` when it can't be told: no reset time, a reset not
+/// within a week after `as_of`, less than [`PACE_MIN_ELAPSED`] of the
+/// window gone, or a percent that is no number.
+pub fn weekly_pace(w: &Window, as_of: DateTime<Utc>) -> Option<Pace> {
+    let remaining = w.resets_at? - as_of;
+    if remaining <= chrono::Duration::zero() || remaining > WEEK || !w.percent.is_finite() {
+        return None;
+    }
+    let elapsed = WEEK - remaining;
+    if elapsed < PACE_MIN_ELAPSED {
+        return None;
+    }
+    let projected = w.percent * WEEK.num_seconds() as f64 / elapsed.num_seconds() as f64;
+    let unused = (100.0 - projected).clamp(0.0, 100.0).round() as u8;
+    Some(Pace {
+        on_pace: unused == 0,
+        unused_percent: unused,
+    })
+}
+
 /// A weekly limit on one model (Fable, say), beside the weekly window that
 /// covers every model: a `limits[]` row of kind `weekly_scoped` in the
 /// usage API's answer, named by its `scope.model`.
@@ -3256,6 +3300,53 @@ mod tests {
         let failed = Usage::unavailable(Reason::RateLimited).with_source(Source::Live);
         assert_eq!(cache_record("work", &failed, now), None);
         assert_eq!(cache_record("work", &Usage::ok(None, None), now), None);
+    }
+
+    #[test]
+    fn weekly_pace_projects_the_rate_so_far_to_the_reset() {
+        let now = at("2026-10-10T12:00:00Z");
+        let pace = |percent: f64, secs_left: i64| {
+            let w = Window {
+                percent,
+                resets_at: Some(now + chrono::Duration::seconds(secs_left)),
+            };
+            weekly_pace(&w, now)
+        };
+        let off = |unused| {
+            Some(Pace {
+                on_pace: false,
+                unused_percent: unused,
+            })
+        };
+        let on = Some(Pace {
+            on_pace: true,
+            unused_percent: 0,
+        });
+        // 2 days left, 5 gone: 38% in 5 days is 53.2% in 7, 46.8% unused.
+        assert_eq!(pace(38.0, 2 * 86400), off(47));
+        assert_eq!(pace(0.0, 2 * 86400), off(100));
+        assert_eq!(pace(75.0, 2 * 86400), on);
+        assert_eq!(pace(100.0, 2 * 86400), on);
+        // Half the week gone: the allowance is reached at 50% used, not 49%.
+        let half = 84 * 3600;
+        assert_eq!(pace(50.0, half), on);
+        assert_eq!(pace(49.0, half), off(2));
+        // 49.8% would leave 0.4% unused: on pace, never "~0% unused".
+        assert_eq!(pace(49.8, half), on);
+        // 6 hours of the week gone is enough to tell; a second less is not.
+        let week = 7 * 86400;
+        assert_eq!(pace(1.0, week - 6 * 3600), off(72));
+        assert_eq!(pace(1.0, week - 6 * 3600 + 1), None);
+        // A reset no week ahead, or past.
+        assert_eq!(pace(10.0, week + 1), None);
+        assert_eq!(pace(10.0, 0), None);
+        assert_eq!(pace(10.0, -60), None);
+        assert_eq!(pace(f64::NAN, 2 * 86400), None);
+        let no_reset = Window {
+            percent: 38.0,
+            resets_at: None,
+        };
+        assert_eq!(weekly_pace(&no_reset, now), None);
     }
 
     #[test]
