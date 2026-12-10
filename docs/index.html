@@ -23,7 +23,7 @@
     "description": "Manage multiple Claude Code profiles (accounts) from one CLI.",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux",
-    "softwareVersion": "0.18.0",
+    "softwareVersion": "0.19.0",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "codeRepository": "https://github.com/luongnv89/mcc",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -56,7 +56,7 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div>
-        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.18.0"><span class="pill-tag">v0.18.0</span> What's new: weekly model limits and usage credits<span aria-hidden="true">→</span></a></p>
+        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.19.0"><span class="pill-tag">v0.19.0</span> What's new: each account's weekly pace in mcc usage<span aria-hidden="true">→</span></a></p>
         <span class="eyebrow">Open-source CLI · macOS &amp; Linux</span>
         <h1>Run every Claude Code account <span class="hl">side by side.</span></h1>
         <p class="lede">Claude Code keeps one login in <code>~/.claude</code>. mcc gives each account its own command and a copy of your setup: <code>work</code> for one, <code>claude</code> for the other.</p>
@@ -314,7 +314,7 @@ Login successful.
           <div class="sim-cap">
             <div>
               <h3>Every limit on one screen</h3>
-              <p><code>mcc usage</code> shows each account's 5-hour and weekly usage and when it resets. Anything at 80% gets a <code>!</code>, at 95% a <code>!!</code>, so it reads the same without colour. <code>mcc usage --watch 30</code> keeps the table on screen, redrawn every 30 seconds. With the opt-in live lookup, <code>mcc usage --all</code> also shows each account's weekly limits on single models, such as Fable, and its usage credits. Other apps on your machine, such as CUStats for Mac, read the same numbers from mcc's usage export.</p>
+              <p><code>mcc usage</code> shows each account's 5-hour and weekly usage and when it resets. Anything at 80% gets a <code>!</code>, at 95% a <code>!!</code>, so it reads the same without colour. <code>mcc usage --watch 30</code> keeps the table on screen, redrawn every 30 seconds. A <code>PACE</code> column says whether each account is on pace to use its weekly allowance before it resets, or about how much would go unused. With the opt-in live lookup, <code>mcc usage --all</code> also shows each account's weekly limits on single models, such as Fable, and its usage credits, as columns of the same table. Other apps on your machine, such as CUStats for Mac, read the same numbers from mcc's usage export.</p>
             </div>
             <ul class="sim-facts">
               <li>Reads no token, touches no network</li>

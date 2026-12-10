@@ -52,7 +52,25 @@
           <h2>Unreleased</h2>
           <span class="pill pill-muted">main</span>
         </div>
-        <p style="margin:0">Nothing yet beyond 0.18.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+        <p style="margin:0">Nothing yet beyond 0.19.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+      </article>
+
+      <article class="release" id="v0.19.0">
+        <div class="release-head">
+          <h2>0.19.0</h2>
+          <span class="pill pill-muted">2026-12-10</span>
+        </div>
+        <p><code>mcc usage</code> now shows whether each account is on pace to use its weekly allowance before the weekly reset, or about how much would go unused at its current rate. The weekly model limits (Fable) and usage credits added in 0.18.0 now sit in the usage table itself. <a href="https://github.com/luongnv89/mcc/releases/tag/v0.19.0">Release v0.19.0</a>.</p>
+
+        <h3>Added</h3>
+        <ul>
+          <li><code>mcc usage</code> has a <code>PACE</code> column: <code>on pace</code> when an account, at the rate it has used its weekly allowance so far, uses all of it by the weekly reset, or about how much would go unused (<code>~47% unused</code>), so you can plan your work across accounts. It comes from each account's own weekly usage and reset time, and shows <code>—</code> when it can't be told yet (less than 6 hours of the week gone, or no reset time). It never changes the row order, and mcc still never picks or switches accounts by their remaining usage. On a narrow terminal the pace moves to a block under the table. <code>--json</code> and <code>--json-v2</code> add a <code>pacing</code> key, so existing readers keep working unchanged. See <a href="docs.html#usage-pace">Weekly pace</a>.</li>
+        </ul>
+
+        <h3>Changed</h3>
+        <ul>
+          <li><code>mcc usage</code> shows each account's weekly model limits (Fable) and usage credits as <code>FABLE</code> and <code>CREDITS</code> columns of the table, right after <code>WEEKLY</code>, instead of in a separate block. When the saved limits are older than the row's usage, <code>UPDATED</code> shows both ages. When the terminal is too narrow for them, they move to the block under the table as before, so it still fits 80 columns. See <a href="docs.html#cmd-usage">mcc usage</a>.</li>
+        </ul>
       </article>
 
       <article class="release" id="v0.18.0">

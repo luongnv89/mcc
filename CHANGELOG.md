@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-10
+
+`mcc usage` now shows each account's weekly pace: whether the account is on pace to use its weekly allowance by the weekly reset, or about how much would go unused at its current rate, in a `PACE` column (or a block under the table on narrow terminals) and as an additive `pacing` key in `--json` and `--json-v2`. The weekly model limits (Fable) and usage credits added in 0.18.0 now sit in the usage table itself, right after `WEEKLY`, falling back to the block under the table only when the table would otherwise lose its bars or `UPDATED` column. mcc still never picks, ranks or switches accounts by remaining usage.
+
 ### Added
 
 - `mcc usage` shows each account's weekly pace in a `PACE` column: whether the account, using its weekly allowance at the rate it has so far this week, uses all of it by the weekly reset (`on pace`), or about how much would go unused (`~47% unused`), so you can plan your work across accounts. It comes from that account's own weekly percent and reset time alone, as of when they were measured, and is `—` when it can't be told (no weekly reset time, or less than 6 hours of the week gone); Devin's and API-key profiles' rows have none. It never changes the row order, and mcc still never picks, ranks or starts an account by its remaining usage. When the table would need a narrower bar or lose its `UPDATED` column to fit it, the pace moves to a block under the table, so it still shows at 80 columns, and it never pushes the `FABLE` or `CREDITS` columns out of the table. `--json` and `--json-v2` end such a profile's object with an additive `pacing` key (`{"on_pace": false, "unused_percent": 47}`), left out where the pace is unknown. ([#180](https://github.com/luongnv89/mcc/issues/180))
@@ -322,7 +326,8 @@ The first version of mcc.
 - Access tokens are kept in memory only, sent only to the usage endpoint for their own profile, and never printed, logged or written to disk. Expired tokens are never sent. ([#15](https://github.com/luongnv89/mcc/pull/15))
 - GitHub private vulnerability reporting is enabled, and `contact@luongnv.com` is listed as the security contact. ([#21](https://github.com/luongnv89/mcc/pull/21))
 
-[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/luongnv89/mcc/releases/tag/v0.19.0
 [0.18.0]: https://github.com/luongnv89/mcc/releases/tag/v0.18.0
 [0.17.0]: https://github.com/luongnv89/mcc/releases/tag/v0.17.0
 [0.16.0]: https://github.com/luongnv89/mcc/releases/tag/v0.16.0
