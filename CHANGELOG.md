@@ -4,6 +4,10 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- `mcc usage` shows each account's weekly pace in a `PACE` column: whether the account, using its weekly allowance at the rate it has so far this week, uses all of it by the weekly reset (`on pace`), or about how much would go unused (`~47% unused`), so you can plan your work across accounts. It comes from that account's own weekly percent and reset time alone, as of when they were measured, and is `—` when it can't be told (no weekly reset time, or less than 6 hours of the week gone); Devin's and API-key profiles' rows have none. It never changes the row order, and mcc still never picks, ranks or starts an account by its remaining usage. When the table would need a narrower bar or lose its `UPDATED` column to fit it, the pace moves to a block under the table, so it still shows at 80 columns, and it never pushes the `FABLE` or `CREDITS` columns out of the table. `--json` and `--json-v2` end such a profile's object with an additive `pacing` key (`{"on_pace": false, "unused_percent": 47}`), left out where the pace is unknown. ([#180](https://github.com/luongnv89/mcc/issues/180))
+
 ### Changed
 
 - `mcc usage` shows each account's weekly model limits (Fable) and usage credits in the usage table itself, right after the `WEEKLY` column, instead of in a separate block: a `FABLE` column and a `CREDITS` column when an account has credits, then the weekly window's `RESETS IN` (and a `FABLE RESETS IN` only when Fable resets at another time than the weekly window). When the saved limits are older than the row's usage, `UPDATED` shows both ages (`just now, Fable 2h ago`). When the table would need a narrower bar or lose its `UPDATED` column to fit these columns, they move to the block under it as before, so the table still fits 80 columns; a profile without usage keeps its saved limits and credits in that block either way. ([#176](https://github.com/luongnv89/mcc/issues/176), [#178](https://github.com/luongnv89/mcc/issues/178))
