@@ -602,3 +602,34 @@ fn clean_never_follows_a_symlink() {
         assert_eq!(sb.exists(&at), args.len() == 2, "{args:?}");
     }
 }
+
+/// --quiet never hides what is about to be deleted.
+#[test]
+fn quiet_still_shows_the_preview() {
+    let sb = sandbox();
+    clean(&sb, &["--older-than", "14d", "--dry-run", "--quiet"])
+        .success()
+        .stderr(predicate::str::contains("2.7 MB · 2 sessions"));
+}
+
+#[test]
+fn clean_help_keeps_options_and_filters_apart() {
+    let sb = Sandbox::new();
+    for (args, own) in [
+        (
+            &["transcripts", "--help"][..],
+            &["--by", "--limit", "--json"][..],
+        ),
+        (
+            &["transcripts", "clean", "--help"],
+            &["--all", "--details-only", "--dry-run", "--yes"],
+        ),
+    ] {
+        let help = stdout_of(sb.mcc().args(args));
+        let (options, filters) = help.split_once("\nFilters:").unwrap();
+        for o in own {
+            assert!(options.contains(o), "{o} is not among the options:\n{help}");
+        }
+        assert!(filters.contains("--older-than"), "{help}");
+    }
+}

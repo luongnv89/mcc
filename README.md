@@ -937,7 +937,7 @@ mcc transcripts clean --account work --older-than 2w --yes   # in a script
 ```
 
 - **It is permanent.** There is no trash: the space is free at once.
-- **A whole session** goes with its subagents, tool outputs, undo snapshots and task list, and can't be resumed or rewound any more. With **`--details-only`** the conversation stays and can still be resumed; Claude just can't open those subagent transcripts and saved tool outputs again.
+- **A whole session** goes with its subagents, tool outputs, undo snapshots and task list, and can't be resumed or rewound any more. With **`--details-only`** the conversation stays and can still be resumed, but Claude can't open again what Claude Code had saved beside it: subagent transcripts, long tool outputs, images from MCP tools, and messages of yours too long to send in full.
 - **Never deleted:** project memory, settings, logins, prompt history, sessions that are running, and sessions active in the last hour. Each session is checked again right before it is deleted.
 - **Sharing accounts** lose sessions together, so naming only some of them with `--account` is refused.
 - **Without a terminal** it needs `--yes` (or `--dry-run`) and a filter; `--all` stands for every session. mcc exits 1 when something could not be deleted, after deleting the rest.

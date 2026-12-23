@@ -7,7 +7,7 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 ### Added
 
 - `mcc transcripts` shows how much disk space Claude Code's session transcripts take across every account: an overview, or one view with `--by account`, `project`, `day`, `week`, `month` or `session`, narrowed with `--account`, `--project`, `--older-than`, `--since`, `--until`, `--larger-than` and `--session`. `--json` has exact bytes.
-- `mcc transcripts clean` permanently deletes the transcripts those filters match, or the projects, accounts or weeks you tick in a list, after a preview and a confirmation. `--details-only` deletes only subagent transcripts and saved tool outputs and keeps the conversations, which can still be resumed. Project memory, running sessions and sessions active in the last hour are never deleted.
+- `mcc transcripts clean` permanently deletes the transcripts those filters match, or the projects, accounts or weeks you tick in a list, after a preview and a confirmation. `--details-only` keeps the conversations, which can still be resumed, and deletes only what Claude Code saved beside them: subagent transcripts, long tool outputs, images from MCP tools and messages too long to send in full. Project memory, running sessions and sessions active in the last hour are never deleted.
 - `mcc doctor` warns when session transcripts take more than 10 GB, all accounts together.
 
 ## [0.19.0] - 2026-12-10

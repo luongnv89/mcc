@@ -27,8 +27,9 @@ use crate::paths::Paths;
 /// The name `mcc transcripts` gives ~/.claude.
 pub const DEFAULT_ACCOUNT: &str = "default";
 
-/// The folders of a session's directory that hold its details. A session
-/// still resumes without them.
+/// The folders of a session's directory that hold its details. Claude Code
+/// puts images MCP tools returned and very long messages of the user in
+/// `tool-results/` too. A session still resumes without them.
 pub const DETAILS: [&str; 2] = ["subagents", "tool-results"];
 
 /// A session active this recently is never deleted: it may be running where
@@ -128,7 +129,7 @@ pub fn scan(stores: Vec<Store>) -> Scan {
         };
         for dir in dirs.flatten() {
             if dir.file_type().is_ok_and(|t| t.is_dir()) {
-                scan_project(&mut out, i, &dir.path());
+                scan_project(&mut out, i, &dir.path(), None);
             }
         }
     }
@@ -136,7 +137,8 @@ pub fn scan(stores: Vec<Store>) -> Scan {
     out
 }
 
-fn scan_project(out: &mut Scan, store: usize, dir: &Path) {
+/// The sessions of the project directory `dir`, or `only` the one with this id.
+fn scan_project(out: &mut Scan, store: usize, dir: &Path, only: Option<&str>) {
     let Some(project_dir) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
         return;
     };
@@ -146,7 +148,11 @@ fn scan_project(out: &mut Scan, store: usize, dir: &Path) {
         .min_depth(1)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() != 1 || session_id(&e.file_name().to_string_lossy()).is_some())
+        .filter_entry(|e| {
+            e.depth() != 1
+                || session_id(&e.file_name().to_string_lossy())
+                    .is_some_and(|id| only.is_none_or(|o| o == id))
+        })
     {
         let Ok(entry) = entry else {
             out.unreadable += 1;
@@ -193,6 +199,9 @@ fn scan_project(out: &mut Scan, store: usize, dir: &Path) {
         }
     }
     out.sessions.extend(found.into_values());
+    if only.is_some() {
+        return;
+    }
     if let Entry::Vacant(e) = out.project_paths.entry(project_dir) {
         transcripts.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
         if let Some(path) = transcripts
@@ -391,9 +400,11 @@ impl Live {
                     live.ids.insert(id);
                     known.insert(pid);
                 } else {
+                    // When the file was made, should it be written again.
                     let since = f
                         .metadata()
-                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|m| m.modified().ok().into_iter().chain(m.created()).min())
                         .unwrap_or(SystemTime::UNIX_EPOCH);
                     let t = unknown.entry(pid).or_insert(since);
                     *t = since.min(*t);
@@ -456,7 +467,7 @@ pub enum Deleted {
 pub fn delete(store: &Store, s: &Session, details_only: bool) -> Result<Deleted> {
     let project = store.projects.join(&s.project_dir);
     let mut seen = Scan::default();
-    scan_project(&mut seen, s.store, &project);
+    scan_project(&mut seen, s.store, &project, Some(&s.id));
     let Some(now) = seen.sessions.into_iter().find(|n| n.id == s.id) else {
         return Ok(Deleted::Gone);
     };

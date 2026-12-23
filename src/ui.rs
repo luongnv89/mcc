@@ -140,13 +140,20 @@ pub fn error(msg: &str, hint: Option<&str>) {
 
 /// Aligned `key: value` row used by reports.
 pub fn kv(key: &str, value: &str) {
-    log::write("INFO", &format!("{key}: {value}"));
-    if !settings().quiet {
-        emit(&format!(
-            "    {:<18} {value}",
-            style(format!("{key}:")).dim()
-        ));
+    if settings().quiet {
+        log::write("INFO", &format!("{key}: {value}"));
+    } else {
+        kv_always(key, value);
     }
+}
+
+/// [`kv`] that `--quiet` doesn't hide: what a command is about to delete.
+pub fn kv_always(key: &str, value: &str) {
+    log::write("INFO", &format!("{key}: {value}"));
+    emit(&format!(
+        "    {:<18} {value}",
+        style(format!("{key}:")).dim()
+    ));
 }
 
 /// Closing summary: `Result: DONE — …` style line.

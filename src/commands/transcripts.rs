@@ -574,26 +574,26 @@ fn preview(paths: &Paths, scan: &Scan, plan: &Plan, details_only: bool, size: &s
         }
         parts.join(", ")
     };
-    ui::kv(
+    ui::kv_always(
         "Delete",
         &format!("{size} · {}", plural(plan.delete.len(), "session")),
     );
-    ui::kv(
+    ui::kv_always(
         "What",
         if details_only {
-            "subagent transcripts and tool outputs; the conversations stay"
+            "subagent transcripts and saved tool outputs, images and long messages; the conversations stay"
         } else {
             "whole sessions, with their undo snapshots; they can't be resumed any more"
         },
     );
-    ui::kv("Accounts", &list(By::Account, usize::MAX));
-    ui::kv("Projects", &list(By::Project, 5));
+    ui::kv_always("Accounts", &list(By::Account, usize::MAX));
+    ui::kv_always("Projects", &list(By::Project, 5));
     let days = || plan.delete.iter().map(|s| transcripts::day(s.last));
     if let (Some(from), Some(to)) = (days().min(), days().max()) {
-        ui::kv("Last active", &format!("{from} to {to}"));
+        ui::kv_always("Last active", &format!("{from} to {to}"));
     }
     if let Some(kept) = plan.kept() {
-        ui::kv("Kept", &kept);
+        ui::kv_always("Kept", &kept);
     }
 }
 
@@ -652,7 +652,7 @@ fn choose_details_only(sessions: &[&Session]) -> Result<bool> {
         ui::human_size(bytes(sessions))
     );
     let only = format!(
-        "only subagent transcripts and tool outputs ({}): the conversations stay",
+        "only details ({}): subagent transcripts, saved tool outputs; the conversations stay",
         ui::human_size(details(sessions))
     );
     Ok(ui::select("Delete", &[&whole, &only], 0, "pass --details-only")? == 1)

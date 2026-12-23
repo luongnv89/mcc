@@ -529,8 +529,8 @@ pub enum Command {
         "Options narrow each other; one given several times matches any of its values.\n",
         "\n",
         "A session is its conversation and its DETAILS: the transcripts of its subagents\n",
-        "and the tool outputs too long for the conversation. It counts on the day it was\n",
-        "last active. Accounts that share sessions (`mcc share`) are one row, counted\n",
+        "and what was too long for the conversation, mostly tool outputs. It counts on\n",
+        "the day it was last active. Accounts that share sessions (`mcc share`) are one row, counted\n",
         "once. Sizes are disk space. Project memory and files of your own are neither\n",
         "counted nor deleted.\n",
         "\n",
@@ -1448,8 +1448,9 @@ pub enum TranscriptsAction {
         "\n",
         "A whole session goes with its subagents, tool outputs, undo snapshots and task\n",
         "list, and can't be resumed or rewound any more. With --details-only the\n",
-        "conversation stays and can still be resumed; Claude just can't open those\n",
-        "subagent transcripts and saved tool outputs again.\n",
+        "conversation stays and can still be resumed, but Claude can't open again what\n",
+        "Claude Code had saved beside it: subagent transcripts, long tool outputs,\n",
+        "images from MCP tools, and messages of yours too long to send in full.\n",
         "\n",
         "Never deleted: project memory, settings, logins, prompt history, sessions that\n",
         "are running, and sessions active in the last hour. Each session is checked again\n",
@@ -1470,7 +1471,7 @@ pub struct TranscriptsCleanArgs {
     #[arg(long, conflicts_with_all = ["account", "project", "older_than", "since", "until", "larger_than", "session"])]
     pub all: bool,
 
-    /// Delete only subagent transcripts and tool outputs; keep the conversations
+    /// Delete only subagent transcripts and saved tool outputs (with MCP images and very long messages); keep the conversations
     #[arg(long)]
     pub details_only: bool,
 

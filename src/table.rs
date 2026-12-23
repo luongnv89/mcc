@@ -395,6 +395,50 @@ mod tests {
         assert_eq!(joined, name);
     }
 
+    /// The session view: a path in the second column wraps, not the id.
+    #[test]
+    fn another_column_can_wrap() {
+        let path = "~/workspace/montimage/mmt/security-rule-generator/and/further/down";
+        let t = Table {
+            columns: vec![
+                Column::left("SESSION"),
+                Column::left("PROJECT"),
+                Column::left("ACCOUNT").keep(2),
+                Column::right("SIZE"),
+                Column::right("DETAILS").keep(0),
+                Column::left("LAST").keep(1),
+            ],
+            rows: vec![
+                ["0a0a0a0a", path, "work + lab", "1.4 GB", "1.1 GB", "2d ago"]
+                    .map(text)
+                    .to_vec(),
+            ],
+            wraps: 1,
+        };
+        for width in [120, 80, 60, 59, 40, 24, 20] {
+            let r = t.styled(width);
+            let all = r.lines.join("\n");
+            for l in &r.lines {
+                assert!(measure_text_width(l) <= width, "{width}: {l:?}");
+            }
+            assert!(
+                all.contains("0a0a0a0a") && all.contains("1.4 GB"),
+                "{width}:\n{all}"
+            );
+            for (header, field) in [
+                ("ACCOUNT", "work"),
+                ("DETAILS", "1.1 GB"),
+                ("LAST", "2d ago"),
+            ] {
+                let shown = all.replace(path, "").contains(field);
+                assert!(
+                    shown || r.hidden.contains(&header),
+                    "{width}: {header}\n{all}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn details_go_before_last() {
         let name = "x".repeat(30);
