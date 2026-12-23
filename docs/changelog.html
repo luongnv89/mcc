@@ -52,7 +52,27 @@
           <h2>Unreleased</h2>
           <span class="pill pill-muted">main</span>
         </div>
-        <p style="margin:0">Nothing yet beyond 0.19.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+        <p style="margin:0">Nothing yet beyond 0.20.0. Follow <a href="https://github.com/luongnv89/mcc/commits/main">commits on <code>main</code></a> for work in progress.</p>
+      </article>
+
+      <article class="release" id="v0.20.0">
+        <div class="release-head">
+          <h2>0.20.0</h2>
+          <span class="pill pill-muted">2026-12-24</span>
+        </div>
+        <p>You can now see how much disk space your Claude Code sessions take across every account, and free it: <code>mcc transcripts</code> shows it by account, project, date or session, and <code>mcc transcripts clean</code> permanently deletes the sessions you choose, after a preview and a confirmation. <a href="https://github.com/luongnv89/mcc/releases/tag/v0.20.0">Release v0.20.0</a>.</p>
+
+        <h3>Added</h3>
+        <ul>
+          <li><code>mcc transcripts</code> shows how much disk space Claude Code's session transcripts take across every account: an overview, or one view with <code>--by account</code>, <code>project</code>, <code>day</code>, <code>week</code>, <code>month</code> or <code>session</code>. <code>--account</code>, <code>--project</code>, <code>--older-than</code>, <code>--since</code>, <code>--until</code>, <code>--larger-than</code> and <code>--session</code> narrow it, and <code>--json</code> has exact bytes. See <a href="docs.html#cmd-transcripts">mcc transcripts</a>.</li>
+          <li><code>mcc transcripts clean</code> permanently deletes the sessions those filters match, or the projects, accounts or weeks you tick in a list, after a preview and a confirmation; <code>--dry-run</code> stops at the preview. A deleted session can't be resumed. <code>--details-only</code> keeps the conversations, which can still be resumed, and deletes only what Claude Code saved beside them: subagent transcripts, long tool outputs, images from MCP tools and messages too long to send in full. Project memory, running sessions and sessions active in the last hour are never deleted. See <a href="docs.html#cmd-transcripts">mcc transcripts</a>.</li>
+          <li><code>mcc doctor</code> warns when session transcripts take more than 10 GB, all accounts together. <code>mcc transcripts</code>, and <code>mcc doctor</code> without a profile, read the start of up to three transcripts per project to find the project's folder. Nothing they read leaves your machine (see <a href="privacy.html#reads">Privacy</a>). See <a href="docs.html#cmd-doctor">mcc doctor</a>.</li>
+        </ul>
+
+        <h3>Fixed</h3>
+        <ul>
+          <li>The install script builds from source again when there is no prebuilt binary to download and your curl is version 8.14.1, which reports success for a failed download. It stopped with an error about a missing checksum tool instead.</li>
+        </ul>
       </article>
 
       <article class="release" id="v0.19.0">

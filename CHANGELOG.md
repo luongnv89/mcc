@@ -4,15 +4,19 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-24
+
+`mcc transcripts` shows how much disk space Claude Code's session transcripts take across every account, by account, project, date or session, and `mcc transcripts clean` permanently deletes the ones you choose, after a preview and a confirmation. With `--details-only` it keeps the conversations and deletes only what was saved beside them, such as subagent transcripts and long tool outputs. Project memory, running sessions and sessions active in the last hour are never deleted. `mcc doctor` now warns when transcripts take more than 10 GB, and `install.sh` builds from source again when there is no prebuilt binary and curl is 8.14.1.
+
 ### Added
 
-- `mcc transcripts` shows how much disk space Claude Code's session transcripts take across every account: an overview, or one view with `--by account`, `project`, `day`, `week`, `month` or `session`, narrowed with `--account`, `--project`, `--older-than`, `--since`, `--until`, `--larger-than` and `--session`. `--json` has exact bytes.
-- `mcc transcripts clean` permanently deletes the transcripts those filters match, or the projects, accounts or weeks you tick in a list, after a preview and a confirmation. `--details-only` keeps the conversations, which can still be resumed, and deletes only what Claude Code saved beside them: subagent transcripts, long tool outputs, images from MCP tools and messages too long to send in full. Project memory, running sessions and sessions active in the last hour are never deleted.
-- `mcc doctor` warns when session transcripts take more than 10 GB, all accounts together.
+- `mcc transcripts` shows how much disk space Claude Code's session transcripts take across every account: an overview, or one view with `--by account`, `project`, `day`, `week`, `month` or `session`, narrowed with `--account`, `--project`, `--older-than`, `--since`, `--until`, `--larger-than` and `--session`. `--json` has exact bytes. ([#182](https://github.com/luongnv89/mcc/pull/182))
+- `mcc transcripts clean` permanently deletes the transcripts those filters match, or the projects, accounts or weeks you tick in a list, after a preview and a confirmation. `--details-only` keeps the conversations, which can still be resumed, and deletes only what Claude Code saved beside them: subagent transcripts, long tool outputs, images from MCP tools and messages too long to send in full. Project memory, running sessions and sessions active in the last hour are never deleted. ([#182](https://github.com/luongnv89/mcc/pull/182))
+- `mcc doctor` warns when session transcripts take more than 10 GB, all accounts together. `mcc transcripts`, and `mcc doctor` without a profile, read the start of up to three transcripts per project to find the project's folder. Nothing they read leaves your machine. ([#182](https://github.com/luongnv89/mcc/pull/182))
 
 ### Fixed
 
-- `install.sh` builds from source again when there is no prebuilt binary to download with curl 8.14.1, which reports success for a failed download when `--retry` is set. The installer stopped with "neither sha256sum nor shasum was found" instead.
+- `install.sh` builds from source again when there is no prebuilt binary to download with curl 8.14.1, which reports success for a failed download when `--retry` is set. The installer stopped with "neither sha256sum nor shasum was found" instead. ([#182](https://github.com/luongnv89/mcc/pull/182))
 
 ## [0.19.0] - 2026-12-10
 
@@ -336,7 +340,8 @@ The first version of mcc.
 - Access tokens are kept in memory only, sent only to the usage endpoint for their own profile, and never printed, logged or written to disk. Expired tokens are never sent. ([#15](https://github.com/luongnv89/mcc/pull/15))
 - GitHub private vulnerability reporting is enabled, and `contact@luongnv.com` is listed as the security contact. ([#21](https://github.com/luongnv89/mcc/pull/21))
 
-[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/luongnv89/mcc/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/luongnv89/mcc/releases/tag/v0.20.0
 [0.19.0]: https://github.com/luongnv89/mcc/releases/tag/v0.19.0
 [0.18.0]: https://github.com/luongnv89/mcc/releases/tag/v0.18.0
 [0.17.0]: https://github.com/luongnv89/mcc/releases/tag/v0.17.0

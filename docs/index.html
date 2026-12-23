@@ -23,7 +23,7 @@
     "description": "Manage multiple Claude Code profiles (accounts) from one CLI.",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux",
-    "softwareVersion": "0.19.0",
+    "softwareVersion": "0.20.0",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "codeRepository": "https://github.com/luongnv89/mcc",
     "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
@@ -56,7 +56,7 @@
   <section class="hero">
     <div class="wrap hero-grid">
       <div>
-        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.19.0"><span class="pill-tag">v0.19.0</span> What's new: each account's weekly pace in mcc usage<span aria-hidden="true">→</span></a></p>
+        <p class="hero-release"><a class="pill pill-link" href="changelog.html#v0.20.0"><span class="pill-tag">v0.20.0</span> What's new: see and clean up session transcript disk space<span aria-hidden="true">→</span></a></p>
         <span class="eyebrow">Open-source CLI · macOS &amp; Linux</span>
         <h1>Run every Claude Code account <span class="hl">side by side.</span></h1>
         <p class="lede">Claude Code keeps one login in <code>~/.claude</code>. mcc gives each account its own command and a copy of your setup: <code>work</code> for one, <code>claude</code> for the other.</p>
@@ -546,6 +546,11 @@ Here: `work` — the default for ~/code/app
           <h3>Shared plugins</h3>
           <p>A clone shares your default's plugins instead of copying them.</p>
         </article>
+        <article class="card feature">
+          <div class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v5"/><path d="M14 11v5"/></svg></div>
+          <h3>Transcript cleanup</h3>
+          <p><a href="docs.html#cmd-transcripts"><code>mcc transcripts</code></a> shows the disk space your sessions take, by account, project or date. <code>mcc transcripts clean</code> permanently deletes the ones you choose, after a preview.</p>
+        </article>
         <article class="card feature feature-wide">
           <div class="icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9.1 9a3 3 0 015.8 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg></div>
           <h3>Why not just a shell alias?</h3>
@@ -639,7 +644,7 @@ Here: `work` — the default for ~/code/app
         </details>
         <details>
           <summary>Will it change my existing <code>claude</code> setup?</summary>
-          <div><p>Your default profile stays in <code>~/.claude</code> and keeps the <code>claude</code> command, and you don't sign in again. Five things do reach it: a <code>settings.json</code> key you change in a profile (through <code>mcc sync</code>, after a backup), plugins a cloned profile shares with it, items you link with <code>mcc link</code>, the opt-in <code>mcc statusline install</code>, and <code>mcc default</code>, which asks first. The <a href="docs.html#clone-sync">docs</a> cover each one.</p></div>
+          <div><p>Your default profile stays in <code>~/.claude</code> and keeps the <code>claude</code> command, and you don't sign in again. Six things do reach it: a <code>settings.json</code> key you change in a profile (through <code>mcc sync</code>, after a backup), plugins a cloned profile shares with it, items you link with <code>mcc link</code>, the opt-in <code>mcc statusline install</code>, <code>mcc default</code>, which asks first, and <code>mcc transcripts clean</code>, which permanently deletes the sessions you choose, after a preview. The <a href="docs.html#clone-sync">docs</a> cover each one.</p></div>
         </details>
         <details>
           <summary>What does mcc send over the network?</summary>
