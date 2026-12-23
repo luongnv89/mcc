@@ -140,13 +140,20 @@ pub fn error(msg: &str, hint: Option<&str>) {
 
 /// Aligned `key: value` row used by reports.
 pub fn kv(key: &str, value: &str) {
-    log::write("INFO", &format!("{key}: {value}"));
-    if !settings().quiet {
-        emit(&format!(
-            "    {:<18} {value}",
-            style(format!("{key}:")).dim()
-        ));
+    if settings().quiet {
+        log::write("INFO", &format!("{key}: {value}"));
+    } else {
+        kv_always(key, value);
     }
+}
+
+/// [`kv`] that `--quiet` doesn't hide: what a command is about to delete.
+pub fn kv_always(key: &str, value: &str) {
+    log::write("INFO", &format!("{key}: {value}"));
+    emit(&format!(
+        "    {:<18} {value}",
+        style(format!("{key}:")).dim()
+    ));
 }
 
 /// Closing summary: `Result: DONE — …` style line.
@@ -398,12 +405,36 @@ pub fn select(
         .interact()?)
 }
 
+/// Check any number of `items` (space ticks, enter ends); their indexes.
+pub fn multi_select(prompt: &str, items: &[String], flag_hint: &str) -> anyhow::Result<Vec<usize>> {
+    require_interactive(prompt, flag_hint)?;
+    Ok(dialoguer::MultiSelect::with_theme(&theme())
+        .with_prompt(prompt)
+        .items(items)
+        .interact()?)
+}
+
 pub fn confirm(prompt: &str, default: bool, flag_hint: &str) -> anyhow::Result<bool> {
     require_interactive(prompt, flag_hint)?;
     Ok(dialoguer::Confirm::with_theme(&theme())
         .with_prompt(prompt)
         .default(default)
         .interact()?)
+}
+
+/// `text` (a path, a name from a file) with its control characters spelled
+/// out (`\t`, `\x1b`), so it can't drive the terminal or split a line.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Format a byte count as a human-readable size.

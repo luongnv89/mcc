@@ -1370,3 +1370,13 @@ fn the_export_check_writes_nothing() {
         assert!(!sb.exists(&memo), "{memo}");
     }
 }
+
+#[test]
+fn transcripts_are_checked_for_all_accounts_together() {
+    let sb = healthy();
+    let all = findings(&sb, &[]);
+    let f = one(&all, None, "transcripts");
+    assert_eq!(f["status"], "ok", "{f}");
+    assert!(f["fix"].is_null(), "{f}");
+    assert!(of(&findings(&sb, &["work"]), None, "transcripts").is_empty());
+}

@@ -165,6 +165,26 @@ ok "sync work --yes" sync work --yes
 ok "diff work" diff work
 ok "rename work job" rename work job
 shows "the renamed profile is listed" "job" list --no-usage
+session=0a0a0a0a-1111-4222-8333-444444444444
+mkdir -p "$S/.claude/projects/-e2e-app/$session/subagents" "$S/.claude/projects/-e2e-app/memory"
+printf '{"cwd":"/e2e/app"}\n' > "$S/.claude/projects/-e2e-app/$session.jsonl"
+echo '{}' > "$S/.claude/projects/-e2e-app/$session/subagents/agent-1.jsonl"
+echo 'keep me' > "$S/.claude/projects/-e2e-app/memory/MEMORY.md"
+touch -t 202601010000 "$S/.claude/projects/-e2e-app/$session.jsonl" "$S/.claude/projects/-e2e-app/$session/subagents/agent-1.jsonl"
+ok "transcripts" transcripts
+shows "transcripts --by project names the project" "/e2e/app" transcripts --by project
+shows "transcripts --json has the totals" '"total"' transcripts --by day --json
+shows "transcripts clean --dry-run" "nothing was deleted" transcripts clean --older-than 14d --dry-run
+refuses "transcripts clean needs to be told what" "nothing says which" transcripts clean --yes
+ok "transcripts clean --details-only" transcripts clean --project app --details-only --yes
+shows "the conversation is still there" "0a0a0a0a" transcripts --by session
+ok "transcripts clean --yes" transcripts clean --older-than 14d --yes
+shows "the session is gone" "no transcripts" transcripts
+if [ -f "$S/.claude/projects/-e2e-app/memory/MEMORY.md" ]; then
+  report ok "project memory survives a clean" ""
+else
+  report fail "project memory survives a clean" "MEMORY.md is gone"
+fi
 ok "share job" share job
 ok "share job --off" share job --off
 ok "link job skills" link job skills

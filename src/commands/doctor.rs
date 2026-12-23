@@ -27,8 +27,8 @@ use crate::config::{Config, Profile};
 use crate::error::CliError;
 use crate::paths::Paths;
 use crate::{
-    copy, devin, env_detect, fsutil, manifest, metrics, plugins, shell, ui, usage, usage_export,
-    validate,
+    copy, devin, env_detect, fsutil, manifest, metrics, plugins, shell, transcripts, ui, usage,
+    usage_export, validate,
 };
 
 use super::share::{self, Projects};
@@ -62,6 +62,10 @@ pub struct Finding {
     #[serde(skip)]
     command: bool,
 }
+
+/// Session transcripts taking more disk space than this, all accounts
+/// together, are worth a warning.
+const TRANSCRIPTS_LARGE: u64 = 10 << 30;
 
 /// The variable mcc profiles are told apart by.
 const CONFIG_DIR_VAR: &str = "CLAUDE_CONFIG_DIR";
@@ -126,6 +130,9 @@ pub fn run(paths: &Paths, cfg: &Config, args: &DoctorArgs) -> Result<()> {
     check_rc_files(&mut d);
     check_default_profile(&mut d);
     check_environment(&mut d);
+    if args.profile.is_none() {
+        check_transcripts(&mut d);
+    }
     if default {
         d.profile = Some(statusline::DEFAULT_PROFILE.into());
         check_default(&mut d);
@@ -561,6 +568,30 @@ fn check_default(d: &mut Doctor) {
             shim_missing(d, &dir.join("settings.json"))
         };
         check_usage_export(d, statusline::DEFAULT_PROFILE, &dir, &shim);
+    }
+}
+
+/// The disk space every account's session transcripts take together.
+fn check_transcripts(d: &mut Doctor) {
+    let scan = transcripts::scan(transcripts::stores(d.paths, d.cfg));
+    let sum = |f: fn(&transcripts::Session) -> u64| scan.sessions.iter().map(f).sum::<u64>();
+    transcripts_size(d, sum(|s| s.bytes), sum(|s| s.details));
+}
+
+fn transcripts_size(d: &mut Doctor, bytes: u64, details: u64) {
+    let takes = format!("session transcripts take {}", ui::human_size(bytes));
+    if bytes > TRANSCRIPTS_LARGE {
+        d.push_cmd(
+            "transcripts",
+            Level::Warn,
+            format!(
+                "{takes} on disk, {} of it subagent transcripts and tool outputs",
+                ui::human_size(details)
+            ),
+            "mcc transcripts clean".into(),
+        );
+    } else {
+        d.push("transcripts", Level::Ok, takes);
     }
 }
 
@@ -1679,6 +1710,34 @@ export CLAUDE_CONFIG_DIR=$HOME/.claude-work
         assert_eq!(shell_arg("~/.mcc/profiles/work"), "~/.mcc/profiles/work");
         assert_eq!(shell_arg("~/my dir/x"), "~/'my dir/x'");
         assert_eq!(shell_arg("/a b"), "'/a b'");
+    }
+
+    #[test]
+    fn large_transcripts_are_a_warning_with_a_fix() {
+        let (paths, cfg) = (Paths::new("/h".into()), Config::default());
+        let check = |bytes| {
+            let mut d = Doctor {
+                paths: &paths,
+                cfg: &cfg,
+                claude_bin: None,
+                claude_version: None,
+                read_tokens: false,
+                profile: None,
+                out: Vec::new(),
+            };
+            transcripts_size(&mut d, bytes, bytes / 2);
+            d.out.remove(0)
+        };
+        let ok = check(TRANSCRIPTS_LARGE);
+        assert_eq!((ok.status, ok.fix), (Level::Ok, None));
+        let large = check(TRANSCRIPTS_LARGE + (1 << 30));
+        assert_eq!(large.status, Level::Warn);
+        assert!(
+            large.message.contains("11.0 GB on disk, 5.5 GB"),
+            "{}",
+            large.message
+        );
+        assert_eq!(large.fix.as_deref(), Some("mcc transcripts clean"));
     }
 
     #[test]

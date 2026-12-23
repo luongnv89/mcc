@@ -128,6 +128,8 @@ Examples:
   mcc rename work job            Rename profile `work` (and its command) to `job`
   mcc default work               Trade accounts: ~/.claude signs in to `work`'s account, `work` to the old one
   mcc share work                 Share `work`'s sessions with your other sharing profiles
+  mcc transcripts                Disk space of session transcripts, by account, project and week
+  mcc transcripts clean          Choose transcripts to delete
   mcc project set work           Start `work` in this project (git repo) with `mcc run`
   mcc here                       Which profile (account) `mcc run` starts in this directory, and why
   mcc run                        Start Claude Code with this project's profile
@@ -512,6 +514,35 @@ pub enum Command {
         "  link = [\"skills\", \"agents\"]  # set it with `mcc link`\n",
     ))]
     Link(LinkArgs),
+
+    /// Show how much disk space session transcripts take, and delete the ones you choose
+    #[command(after_help = concat!(
+        "Examples:\n",
+        "  mcc transcripts                            Overview: accounts, biggest projects, weeks\n",
+        "  mcc transcripts --by project --account work\n",
+        "  mcc transcripts --by day --since 2026-12-01\n",
+        "  mcc transcripts --by session --project . --limit 0\n",
+        "  mcc transcripts --by account --json | jq '.total.bytes'\n",
+        "  mcc transcripts clean                      Choose what to delete from a list\n",
+        "  mcc transcripts clean --older-than 14d --dry-run\n",
+        "\n",
+        "Options narrow each other; one given several times matches any of its values.\n",
+        "\n",
+        "A session is its conversation and its DETAILS: the transcripts of its subagents\n",
+        "and what was too long for the conversation, mostly tool outputs. It counts on\n",
+        "the day it was last active. Accounts that share sessions (`mcc share`) are one row, counted\n",
+        "once. Sizes are disk space. Project memory and files of your own are neither\n",
+        "counted nor deleted.\n",
+        "\n",
+        "Piped, each row is one line of tab-separated fields without a header; in the\n",
+        "overview the first field says which list the row is of. --json has exact bytes:\n",
+        "{\"schema\": 2, \"groups\": [...], \"by\": ..., \"total\": {...}}, by account without\n",
+        "--by, and every row unless --limit is given.\n",
+        "\n",
+        "Claude Code itself deletes sessions idle for 30 days (`cleanupPeriodDays` in\n",
+        "settings.json).",
+    ))]
+    Transcripts(TranscriptsArgs),
 
     /// Choose the profile `mcc run` starts with in a project
     #[command(
@@ -1377,6 +1408,129 @@ pub struct SyncArgs {
     /// Do not ask for confirmation
     #[arg(short, long)]
     pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct TranscriptsArgs {
+    #[command(subcommand)]
+    pub action: Option<TranscriptsAction>,
+
+    /// What each row is (default: an overview by account, project and week)
+    #[arg(long, value_enum, value_name = "VIEW")]
+    pub by: Option<TranscriptsBy>,
+
+    /// Show at most N rows, 0 for all (default: 20; fewer in the overview)
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+
+    /// Output JSON, with exact sizes in bytes
+    #[arg(long)]
+    pub json: bool,
+
+    #[command(flatten)]
+    pub filter: TranscriptsFilter,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TranscriptsAction {
+    /// Delete transcripts: preview, confirm, delete
+    #[command(after_help = concat!(
+        "Examples:\n",
+        "  mcc transcripts clean                      Choose accounts, projects or weeks from a list\n",
+        "  mcc transcripts clean --older-than 14d --dry-run\n",
+        "  mcc transcripts clean --older-than 7d --details-only\n",
+        "  mcc transcripts clean --project asm --larger-than 1GB\n",
+        "  mcc transcripts clean --account work --older-than 2w --yes\n",
+        "\n",
+        "Deleting is permanent and frees the space at once. mcc always shows what it is\n",
+        "about to delete and asks first, unless --yes is given.\n",
+        "\n",
+        "A whole session goes with its subagents, tool outputs, undo snapshots and task\n",
+        "list, and can't be resumed or rewound any more. With --details-only the\n",
+        "conversation stays and can still be resumed, but Claude can't open again what\n",
+        "Claude Code had saved beside it: subagent transcripts, long tool outputs,\n",
+        "images from MCP tools, and messages of yours too long to send in full.\n",
+        "\n",
+        "Never deleted: project memory, settings, logins, prompt history, sessions that\n",
+        "are running, and sessions active in the last hour. Each session is checked again\n",
+        "right before it is deleted.\n",
+        "\n",
+        "Accounts that share sessions (`mcc share`) lose them together, so naming only\n",
+        "some of them with --account is refused.\n",
+        "\n",
+        "Exit codes: 0 done, or nothing to delete; 1 something could not be deleted;\n",
+        "2 bad options; 130 interrupted.",
+    ))]
+    Clean(TranscriptsCleanArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TranscriptsCleanArgs {
+    /// Every session of every account
+    #[arg(long, conflicts_with_all = ["account", "project", "older_than", "since", "until", "larger_than", "session"])]
+    pub all: bool,
+
+    /// Delete only subagent transcripts and saved tool outputs (with MCP images and very long messages); keep the conversations
+    #[arg(long)]
+    pub details_only: bool,
+
+    /// Show what would be deleted, and delete nothing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Do not ask for confirmation (needs a filter, or --all)
+    #[arg(short, long)]
+    pub yes: bool,
+
+    #[command(flatten)]
+    pub filter: TranscriptsFilter,
+}
+
+/// Which sessions `mcc transcripts` and its `clean` are about.
+#[derive(Debug, Args)]
+#[command(next_help_heading = "Filters")]
+pub struct TranscriptsFilter {
+    /// Only this account (a profile's alias; "default" is ~/.claude)
+    #[arg(long, value_name = "ALIAS", value_delimiter = ',')]
+    pub account: Vec<String>,
+
+    /// Only this project: a path (. works) or its folder's name
+    #[arg(long, value_name = "PATH|NAME")]
+    pub project: Vec<String>,
+
+    /// Last active longer ago than this: 12h, 14d, 2w or 3m (months)
+    #[arg(long, value_name = "AGE", value_parser = crate::transcripts::parse_age)]
+    pub older_than: Option<std::time::Duration>,
+
+    /// Last active on this day or later
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = crate::transcripts::parse_date)]
+    pub since: Option<chrono::NaiveDate>,
+
+    /// Last active on this day or earlier
+    #[arg(long, value_name = "YYYY-MM-DD", value_parser = crate::transcripts::parse_date)]
+    pub until: Option<chrono::NaiveDate>,
+
+    /// Only sessions bigger than this: 500KB, 100MB or 1.5GB
+    #[arg(long, value_name = "SIZE", value_parser = crate::transcripts::parse_size)]
+    pub larger_than: Option<u64>,
+
+    /// Only this session: its id, or at least the first 8 characters
+    #[arg(long, value_name = "ID", value_parser = crate::transcripts::parse_session)]
+    pub session: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TranscriptsBy {
+    Account,
+    Project,
+    /// The day sessions were last active
+    #[value(alias = "date")]
+    Day,
+    /// Weeks from Monday
+    Week,
+    Month,
+    Session,
 }
 
 #[derive(Debug, Args)]

@@ -26,6 +26,7 @@ pub mod status;
 pub mod statusline;
 pub mod sync;
 pub mod sync_pair;
+pub mod transcripts;
 pub mod usage;
 
 use std::io::Write;

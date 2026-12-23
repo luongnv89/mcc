@@ -20,6 +20,8 @@ mod refresh;
 mod remote_tool;
 mod settings_sync;
 mod shell;
+mod table;
+mod transcripts;
 mod txn;
 mod ui;
 mod usage;
@@ -331,6 +333,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Devin(args) => commands::devin::run(&paths, &args),
         Command::RefreshLaunchers(args) => commands::refresh_launchers::run(&paths, &cfg, &args),
         Command::Statusline(args) => commands::statusline::run(&paths, &mut cfg, &args),
+        Command::Transcripts(args) => commands::transcripts::run(&paths, &cfg, &args),
         Command::Completions(_)
         | Command::Config(_)
         | Command::Doctor(_)
@@ -404,6 +407,10 @@ fn writes_config(command: &Command) -> bool {
         | Command::Run(_)
         | Command::RefreshLaunchers(_)
         | Command::Completions(_) => false,
+        // Never writes the config; `clean` looks at each session again right
+        // before deleting it, and must not block other mcc commands while the
+        // user reads its preview.
+        Command::Transcripts(_) => false,
         // Read-only, and never locked: it reports, it doesn't fix.
         Command::Doctor(_) => false,
         // Read-only, routed before the lock is taken.
