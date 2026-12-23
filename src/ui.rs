@@ -406,6 +406,21 @@ pub fn confirm(prompt: &str, default: bool, flag_hint: &str) -> anyhow::Result<b
         .interact()?)
 }
 
+/// `text` (a path, a name from a file) with its control characters spelled
+/// out (`\t`, `\x1b`), so it can't drive the terminal or split a line.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Format a byte count as a human-readable size.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];

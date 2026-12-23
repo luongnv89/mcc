@@ -128,6 +128,7 @@ Examples:
   mcc rename work job            Rename profile `work` (and its command) to `job`
   mcc default work               Trade accounts: ~/.claude signs in to `work`'s account, `work` to the old one
   mcc share work                 Share `work`'s sessions with your other sharing profiles
+  mcc transcripts                Disk space session transcripts take, by account
   mcc project set work           Start `work` in this project (git repo) with `mcc run`
   mcc here                       Which profile (account) `mcc run` starts in this directory, and why
   mcc run                        Start Claude Code with this project's profile
@@ -512,6 +513,12 @@ pub enum Command {
         "  link = [\"skills\", \"agents\"]  # set it with `mcc link`\n",
     ))]
     Link(LinkArgs),
+
+    /// Show how much disk space session transcripts take
+    #[command(
+        after_help = "Examples:\n  mcc transcripts --by account    What each account's transcripts take\n  mcc transcripts --by project    The same for each project\n\nA session is its conversation and its details: the transcripts of its\nsubagents and the tool outputs too long for the conversation. Accounts that\nshare their sessions (`mcc share`) are one row, counted once. Sizes are disk\nspace; project memory is not counted."
+    )]
+    Transcripts(TranscriptsArgs),
 
     /// Choose the profile `mcc run` starts with in a project
     #[command(
@@ -1377,6 +1384,19 @@ pub struct SyncArgs {
     /// Do not ask for confirmation
     #[arg(short, long)]
     pub yes: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TranscriptsArgs {
+    /// What each row is
+    #[arg(long, value_enum, value_name = "VIEW")]
+    pub by: Option<TranscriptsBy>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TranscriptsBy {
+    Account,
+    Project,
 }
 
 #[derive(Debug, Args)]
