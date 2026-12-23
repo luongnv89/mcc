@@ -103,6 +103,7 @@ Where each file lives, and what clone and sync copy: [How it works in detail](#h
 | Shared plugins | Clones reuse the default's plugins (about 88 MB per profile, one real setup) |
 | Settings overlays | A profile keeps its own `model`, permissions or `env` through every sync |
 | Opt-in session sharing | `--resume` across your own profiles; mixing organizations refused by default |
+| Transcript cleanup | `mcc transcripts` shows the disk space sessions take by account, project or date; `mcc transcripts clean` deletes the ones you choose |
 | `mcc doctor` | Checks every profile and prints a fix for each problem |
 | Agent skill | [mcc-accounts](skills/mcc-accounts/SKILL.md) lets an AI agent see and use your accounts through mcc, and never switches accounts at a limit |
 | Safe changes | Failed `add` rolls back; rc file and sync overwrites are backed up first |
@@ -203,6 +204,7 @@ The full documentation, one collapsed section per topic. `mcc help COMMAND` prin
 - **Usage in Herdr.** [mcc-herdr-plugin](https://github.com/luongnv89/mcc-herdr-plugin) (`herdr plugin install luongnv89/mcc-herdr-plugin`) shows every account's 5-hour and weekly usage in a collapsible pane under Herdr's agent list, with a button that looks every account up live.
 - **Tasks on other machines.** `mcc remote PROFILE MACHINE TASK` has a profile do a task on one of your [`[machines]`](#multiple-machines) over SSH. Claude Code runs here, headless, as the profile, and its one tool runs commands on the machine, which needs only sshd and a shell: no Claude Code, no mcc, no login. Claude's report and a summary of the run come back when it ends, and `--max-turns` and `--timeout` bound it (see [Run a task on another machine](#run-a-task-on-another-machine-mcc-remote)).
 - **Agent skill.** The [mcc-accounts skill](skills/mcc-accounts/SKILL.md) lets an AI agent use your profiles through mcc: tell which account a session or repository uses, report usage and login expiry, run a command or a headless `claude -p` task as a profile you name (`mcc exec`) or, after you confirm, a task on another machine (`mcc remote`), and change mcc settings when you ask. It reads no tokens, hides emails, and never picks, ranks or runs an account because another one is at its limit. See its [installation and usage guide](skills/mcc-accounts/docs/README.md).
+- **Transcript disk space.** `mcc transcripts` shows what session transcripts take by account, project, day, week, month or session, and `mcc transcripts clean` deletes the ones you choose, or only their subagent transcripts and tool outputs, after a preview (see [Transcript disk space](#transcript-disk-space-mcc-transcripts)).
 - **`doctor` and `config`.** `mcc doctor` checks every profile's setup and prints a fix for each problem it finds; `mcc config` reads and changes mcc's settings without hand-editing TOML.
 - **Profiles you can tell apart.** A label and a color per profile, `mcc` on its own for a one-screen status of every profile, and an opt-in launch banner that names the profile and its usage as it starts.
 - **`delete`.** Logs the profile out (clearing its keychain entry), then removes its directory, launcher, shell alias, and registry entry. It refuses the old name of a renamed profile, so that profile's files are never removed by mistake.
@@ -306,6 +308,8 @@ mcc delete job              # remove it completely
 | `mcc default [PROFILE]` | Show the account of the default profile (`~/.claude`), trade accounts with PROFILE, or sign `~/.claude` in to another account with `--new`; signs out and in again through `claude auth`, never moves a credential (see [Choosing the default profile](#choosing-the-default-profile-mcc-default)) | `--new`, `--email ADDRESS`, `--sso`, `--keep-as ALIAS`, `--label LABEL`, `--keep-projects`, `-y` |
 | `mcc share ALIAS` | Share the profile's sessions with the other sharing profiles of its group (off by default; see [Sharing sessions](#sharing-sessions-between-profiles)) | `--off`, `--group NAME`, `--allow-cross-org` |
 | `mcc link ALIAS [ITEMS]` | Link read-mostly items (`skills`, `agents`, `commands`, `output-styles`, `claude-md`) to the default's copy instead of copying them; edits write through to the default (off by default; see [Linking read-mostly items](#linking-read-mostly-items-mcc-link)). `plugins` shares the default's plugins (see [Sharing plugins](#sharing-plugins-mcc-link-alias-plugins)) | `--off` |
+| `mcc transcripts` | Show the disk space session transcripts take, by account, project, date or session (see [Transcript disk space](#transcript-disk-space-mcc-transcripts)) | `--by VIEW`, `--limit N`, `--json`, filters |
+| `mcc transcripts clean` | Delete the transcripts you choose from a list, or that match the filters, after a preview and a confirmation | `--account`, `--project`, `--older-than`, `--since`, `--until`, `--larger-than`, `--session`, `--all`, `--details-only`, `--dry-run`, `-y` |
 | `mcc project set PROFILE` | Make PROFILE the one `mcc run` starts in this project (see [Per-project profiles](#per-project-profiles-mcc-project-and-mcc-run)); also `unset` and `list` | `--path DIR`, `--allow PROFILE`, `list --json`, `list --json-v2` |
 | `mcc here` | Show which profile (account) `mcc run` starts in the current directory, and why: this folder's default, one inherited from a parent folder, or none (`~/.claude`); read-only, even before setup (see [Which account applies here](#which-account-applies-here-mcc-here)) | |
 | `mcc devin [-- DEVIN_ARGS]` | Start the Devin CLI as it is, with its default configuration and its own login (no `--config`, no environment change); `mcc list` and `mcc usage` show Devin's usage (see [Devin](#devin-mcc-devin)) | `--dry-run` |
@@ -367,6 +371,11 @@ mcc default --new --keep-as personal  # sign ~/.claude in to another account; ke
 mcc share work                        # share work's sessions with the other sharing profiles
 work --mcc-share --resume             # the same from the launcher, then pick any shared session
 mcc share work --off                  # stop sharing; work keeps a copy of the sessions
+mcc transcripts                       # disk space of session transcripts: accounts, projects, weeks
+mcc transcripts --by project --account work
+mcc transcripts clean                 # choose what to delete from a list
+mcc transcripts clean --older-than 14d --dry-run   # preview a filter; drop --dry-run to delete
+mcc transcripts clean --older-than 7d --details-only   # keep the conversations
 mcc project set work                  # `mcc run` starts `work` in this git repository
 mcc project set work --allow lab      # …and may offer `lab` when `work` is at its limit
 mcc project set default --path ~/site # …and the default profile in ~/site
@@ -404,6 +413,8 @@ Every `mcc list` and `mcc usage` object ends with `provider` (in `mcc usage`, op
 A Claude Code profile's `usage` can also have `extras`: what a live lookup found beside the two windows, which the status line never reports. `models[]` lists the weekly limits on single models (such as Fable), each with `model`, `percent` and `resets_at`. `credits` describes the account's usage credits: `enabled`, and `used`, `limit` and `balance`, each `null` or an exact amount `{"amount_minor": 320, "currency": "USD", "exponent": 2}` ($3.20). `updated_at` is when `mcc usage --all` looked them up, or `null` for this run's own live lookup. The table shows them as columns beside the weekly window (a `FABLE` column, and `CREDITS`), or in a block under it when the terminal is too narrow for them (and, for a profile without usage, always). Control characters in model names and currency codes are removed. Extras saved before the profile's account last switched are not shown. The key is left out when there is nothing, in both `--json` and `--json-v2`, and `mcc list`'s JSON has it too.
 
 A `mcc usage` object whose weekly pace is known (see **Weekly pace** under [Usage limits](#usage-limits-mcc-list-and-mcc-usage)) has `pacing`, its last key: `{"on_pace": false, "unused_percent": 47}`. `on_pace` is `true` when, at its rate so far, the account uses its whole weekly allowance by the reset; `unused_percent` is the rounded percent of the allowance that would be left unused at the reset (`0` when on pace). The key is left out where the table shows `—`, in both `--json` and `--json-v2`; `mcc list`'s JSON has no such key.
+
+`mcc transcripts --json` has only the versioned shape, `{"schema": 2, "groups": [...], "by": ..., "total": {...}}` (see [Transcript disk space](#transcript-disk-space-mcc-transcripts)).
 
 The contract: within a schema, fields may be added to the objects but are never renamed, removed or given another type. A change that breaks a shape gets a new schema number and a new flag, and the old flag keeps working. Scripts that should notice such a change can use `--json-v2` and check `schema` first, e.g. `mcc list --json-v2 | jq -e '.schema == 2' >/dev/null`.
 
@@ -889,6 +900,47 @@ Editing the key by hand does nothing on its own. `mcc share <alias>` does the ac
 - **Caveats.** In `mcc list`, sharing profiles are marked `(shared)`, or `(shared: <group>)` in a named group (`"share_sessions": true` and `"share_group"` in `mcc list --json`), and their session counts include every sharing profile's sessions in the group. Claude Code removes old transcripts after `cleanupPeriodDays` (30 days unless set in `settings.json`): with sharing, the shortest setting among the sharing profiles applies to all of them.
 
 **Upgrading from an older mcc:** profiles that already share keep using `~/.mcc/shared/projects`, which is now the `default` group's store: nothing is moved, and the config is not rewritten. If they mix organizations (or a work and a personal account), `mcc share` and `--mcc-share` warn on every run but never cut them off; to separate them, run `mcc share <alias> --off` (the profile keeps a copy of every shared session) and then `mcc share <alias> --group <name>`, or keep them together with `mcc share <alias> --allow-cross-org`. Existing launchers and shell aliases are left exactly as they were. `<alias> --mcc-share` needs the current launcher, and an alias that runs it. To get both, run `mcc refresh-launchers` once (or `mcc refresh-launchers work` for a single profile). `CLAUDE_CONFIG_DIR` stays the same, so logins are kept. `mcc share <alias>` works without it, and `mcc list` reminds you while a launcher is out of date (`"launcher_current": false` in `mcc list --json`).
+
+</details>
+
+#### Transcript disk space: `mcc transcripts`
+
+<details>
+<summary>See what sessions take on disk, and delete the ones you choose</summary>
+
+Claude Code keeps every session under the account's `projects/` folder, and deletes one only after 30 days without use (`cleanupPeriodDays` in `settings.json`). With several accounts that adds up to gigabytes. `mcc transcripts` shows where they are:
+
+```sh
+mcc transcripts                              # accounts, the biggest projects, the last weeks
+mcc transcripts --by project --account work  # or --by account, day, week, month, session
+mcc transcripts --by day --since 2026-12-01
+```
+
+```text
+ACCOUNT  SHARE              SIZE   DETAILS  SESSIONS  LAST
+work     ██████░░░░  62%  4.2 GB    3.3 GB       304  just now
+default  ████░░░░░░  38%  2.6 GB    1.4 GB       206  2d ago
+```
+
+- **DETAILS** is the part of the size that is subagent transcripts and saved tool outputs, usually most of it. The rest is the conversations.
+- **What counts.** Sizes are disk space. A session counts on the day it was last active. Accounts that [share sessions](#sharing-sessions-between-profiles) are one row, counted once. Project memory and files of your own in those folders are neither counted nor deleted.
+- **Filters**, the same for `clean`: `--account ALIAS` (`default` is `~/.claude`), `--project PATH|NAME` (`.` works), `--older-than 14d` (or `12h`, `2w`, `3m` for months of 30 days), `--since` and `--until YYYY-MM-DD`, `--larger-than 100MB`, `--session ID`. Different filters narrow each other; one given several times matches any of its values.
+- **Scripts.** Piped, each row is a line of tab-separated fields without a header (in the overview the first field names the list). `--json` has exact bytes: `{"schema": 2, "groups": [{"name", "bytes", "details_bytes", "sessions", "last_active", …}], "by": "account", "total": {…}}`.
+
+**Deleting.** `mcc transcripts clean` alone lets you tick projects, accounts or weeks. With filters it takes what they match. Either way it shows what would go and asks first, `no` being the default:
+
+```sh
+mcc transcripts clean
+mcc transcripts clean --older-than 14d --dry-run       # preview only
+mcc transcripts clean --older-than 7d --details-only   # keep the conversations
+mcc transcripts clean --account work --older-than 2w --yes   # in a script
+```
+
+- **It is permanent.** There is no trash: the space is free at once.
+- **A whole session** goes with its subagents, tool outputs, undo snapshots and task list, and can't be resumed or rewound any more. With **`--details-only`** the conversation stays and can still be resumed; Claude just can't open those subagent transcripts and saved tool outputs again.
+- **Never deleted:** project memory, settings, logins, prompt history, sessions that are running, and sessions active in the last hour. Each session is checked again right before it is deleted.
+- **Sharing accounts** lose sessions together, so naming only some of them with `--account` is refused.
+- **Without a terminal** it needs `--yes` (or `--dry-run`) and a filter; `--all` stands for every session. mcc exits 1 when something could not be deleted, after deleting the rest.
 
 </details>
 

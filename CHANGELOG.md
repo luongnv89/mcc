@@ -4,6 +4,11 @@ All notable changes to mcc are recorded here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- `mcc transcripts` shows how much disk space Claude Code's session transcripts take across every account: an overview, or one view with `--by account`, `project`, `day`, `week`, `month` or `session`, narrowed with `--account`, `--project`, `--older-than`, `--since`, `--until`, `--larger-than` and `--session`. `--json` has exact bytes.
+- `mcc transcripts clean` permanently deletes the transcripts those filters match, or the projects, accounts or weeks you tick in a list, after a preview and a confirmation. `--details-only` deletes only subagent transcripts and saved tool outputs and keeps the conversations, which can still be resumed. Project memory, running sessions and sessions active in the last hour are never deleted.
+
 ## [0.19.0] - 2026-12-10
 
 `mcc usage` now shows each account's weekly pace: whether the account is on pace to use its weekly allowance by the weekly reset, or about how much would go unused at its current rate, in a `PACE` column (or a block under the table on narrow terminals) and as an additive `pacing` key in `--json` and `--json-v2`. The weekly model limits (Fable) and usage credits added in 0.18.0 now sit in the usage table itself, right after `WEEKLY`, falling back to the block under the table only when the table would otherwise lose its bars or `UPDATED` column. mcc still never picks, ranks or switches accounts by remaining usage.

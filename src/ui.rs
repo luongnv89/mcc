@@ -398,6 +398,15 @@ pub fn select(
         .interact()?)
 }
 
+/// Check any number of `items` (space ticks, enter ends); their indexes.
+pub fn multi_select(prompt: &str, items: &[String], flag_hint: &str) -> anyhow::Result<Vec<usize>> {
+    require_interactive(prompt, flag_hint)?;
+    Ok(dialoguer::MultiSelect::with_theme(&theme())
+        .with_prompt(prompt)
+        .items(items)
+        .interact()?)
+}
+
 pub fn confirm(prompt: &str, default: bool, flag_hint: &str) -> anyhow::Result<bool> {
     require_interactive(prompt, flag_hint)?;
     Ok(dialoguer::Confirm::with_theme(&theme())

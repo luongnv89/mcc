@@ -66,6 +66,7 @@
               <li><a href="#cmd-default">default</a></li>
               <li><a href="#cmd-share">share</a></li>
               <li><a href="#cmd-link">link</a></li>
+              <li><a href="#cmd-transcripts">transcripts</a></li>
               <li><a href="#cmd-project">project</a></li>
               <li><a href="#cmd-run">run</a></li>
               <li><a href="#cmd-env">env</a></li>
@@ -173,6 +174,7 @@
             <tr><td><a href="#cmd-default"><code>mcc default [PROFILE]</code></a></td><td>Show the account of the default profile (<code>~/.claude</code>), trade accounts with PROFILE, or sign <code>~/.claude</code> in to another account; never moves a credential</td><td><code>--new</code>, <code>--email</code>, <code>--sso</code>, <code>--keep-as</code>, <code>--label</code>, <code>--keep-projects</code>, <code>-y</code></td></tr>
             <tr><td><a href="#cmd-share"><code>mcc share ALIAS</code></a></td><td>Share the profile's sessions with the other sharing profiles of its group (off by default)</td><td><code>--off</code>, <code>--group NAME</code>, <code>--allow-cross-org</code></td></tr>
             <tr><td><a href="#cmd-link"><code>mcc link ALIAS [ITEMS]</code></a></td><td>Link read-mostly items to the default's copy instead of copying them; edits write through to the default (off by default)</td><td><code>--off</code></td></tr>
+            <tr><td><a href="#cmd-transcripts"><code>mcc transcripts</code></a></td><td>Show the disk space session transcripts take, by account, project, date or session; <code>mcc transcripts clean</code> deletes the ones you choose</td></tr>
             <tr><td><a href="#cmd-project"><code>mcc project set PROFILE</code></a></td><td>Make PROFILE the one <code>mcc run</code> starts in this project; also <code>unset</code> and <code>list</code></td><td><code>--path</code>, <code>--allow</code>, <code>list --json</code></td></tr>
             <tr><td><a href="#cmd-here"><code>mcc here</code></a></td><td>Show which profile (account) <code>mcc run</code> starts in the current directory, and why: this folder's default, one inherited from a parent folder, or none (<code>~/.claude</code>); read-only</td><td></td></tr>
             <tr><td><a href="#cmd-devin"><code>mcc devin [-- DEVIN_ARGS]</code></a></td><td>Start the Devin CLI as it is, with its default configuration and its own login; <code>mcc list</code> and <code>mcc usage</code> show Devin's usage</td><td><code>--dry-run</code></td></tr>
@@ -414,6 +416,14 @@ mcc = "/home/me/.cargo/bin/mcc"     <span class="cm"># optional: mcc's full path
 <span class="p">$ </span>mcc link work skills --off     <span class="cm"># give work its own copy of skills/ again</span>
 <span class="p">$ </span>mcc add lab --clone --link skills  <span class="cm"># clone, linking skills/ instead of copying it</span>
 <span class="p">$ </span>mcc link work plugins          <span class="cm"># share ~/.claude/plugins instead of a copy</span></pre></div>
+
+        <h3 id="cmd-transcripts"><code>mcc transcripts</code> <a class="anchor" href="#cmd-transcripts" aria-label="Link to mcc transcripts">#</a></h3>
+        <p class="synopsis">mcc transcripts [--by VIEW] [--limit N] [--json] [FILTERS]   <span style="color:var(--muted)">or: mcc transcripts clean [FILTERS | --all] [--details-only] [--dry-run] [-y]</span></p>
+        <p>Shows how much disk space Claude Code's session transcripts take: an overview by account, project and week, or one view with <code>--by account</code>, <code>project</code>, <code>day</code>, <code>week</code>, <code>month</code> or <code>session</code>. <code>DETAILS</code> is the part that is subagent transcripts and saved tool outputs. A session counts on the day it was last active, and accounts that <a href="#session-sharing">share sessions</a> are one row. The filters are <code>--account</code>, <code>--project PATH|NAME</code>, <code>--older-than AGE</code>, <code>--since</code> and <code>--until YYYY-MM-DD</code>, <code>--larger-than SIZE</code> and <code>--session ID</code>; they narrow each other.</p>
+        <p><code>clean</code> permanently deletes the sessions the filters match or, without a filter, the projects, accounts or weeks you tick in a list. It always shows what would go and asks first (<code>--dry-run</code> stops there; <code>-y</code> skips the question and needs a filter or <code>--all</code>). A deleted session can't be resumed; <code>--details-only</code> keeps the conversations, which can. Project memory, settings, logins, running sessions and sessions active in the last hour are never deleted.</p>
+        <div class="code"><pre><span class="p">$ </span>mcc transcripts --by project --account work      <span class="cm"># what fills one account</span>
+<span class="p">$ </span>mcc transcripts clean                            <span class="cm"># choose from a list</span>
+<span class="p">$ </span>mcc transcripts clean --older-than 14d --dry-run <span class="cm"># preview, delete nothing</span></pre></div>
 
         <h3 id="cmd-project"><code>mcc project</code> <a class="anchor" href="#cmd-project" aria-label="Link to mcc project">#</a></h3>
         <p class="synopsis">mcc project set PROFILE [--path DIR] [--allow PROFILE…] | unset [--path DIR] | list [--json | --json-v2]</p>

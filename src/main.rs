@@ -407,7 +407,12 @@ fn writes_config(command: &Command) -> bool {
         | Command::Run(_)
         | Command::RefreshLaunchers(_)
         | Command::Completions(_) => false,
-        Command::Transcripts(_) => false,
+        // Deleting is kept apart from `mcc share` moving the same files; the
+        // views only read.
+        Command::Transcripts(args) => matches!(
+            &args.action,
+            Some(cli::TranscriptsAction::Clean(c)) if !c.dry_run
+        ),
         // Read-only, and never locked: it reports, it doesn't fix.
         Command::Doctor(_) => false,
         // Read-only, routed before the lock is taken.

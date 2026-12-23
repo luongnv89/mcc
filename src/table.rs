@@ -89,6 +89,8 @@ pub struct Table {
     /// The first column names the record.
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Cell>>,
+    /// The column whose values wrap when they are too long: paths.
+    pub wraps: usize,
 }
 
 /// What was printed, and the headers of the columns that did not fit.
@@ -146,9 +148,12 @@ impl Table {
                     let names = self
                         .rows
                         .iter()
-                        .map(|r| measure_text_width(&r[0].styled(0)));
-                    let rest =
-                        widest(&lines) - names.max().unwrap_or(0).max(self.columns[0].header.len());
+                        .map(|r| measure_text_width(&r[self.wraps].styled(0)));
+                    let rest = widest(&lines)
+                        - names
+                            .max()
+                            .unwrap_or(0)
+                            .max(self.columns[self.wraps].header.len());
                     let room = width.saturating_sub(rest);
                     if room < MIN_NAME {
                         continue;
@@ -171,21 +176,32 @@ impl Table {
         }
     }
 
-    /// The header and the rows, names wrapped to `name_width` columns.
-    fn aligned(&self, shown: &[usize], bar: usize, name_width: usize) -> Vec<String> {
+    /// The header and the rows, the column that wraps `wrap_at` wide at most.
+    fn aligned(&self, shown: &[usize], bar: usize, wrap_at: usize) -> Vec<String> {
         let mut rows: Vec<Vec<String>> = Vec::new();
         for r in &self.rows {
-            let mut name = wrap(&r[0].styled(0), name_width).into_iter();
-            let first = name.next().unwrap_or_default();
+            let mut parts = wrap(&r[self.wraps].styled(0), wrap_at).into_iter();
+            let mut first = parts.next();
             rows.push(
-                std::iter::once(first)
-                    .chain(shown[1..].iter().map(|&i| r[i].styled(bar)))
+                shown
+                    .iter()
+                    .map(|&i| match i == self.wraps {
+                        true => first.take().unwrap_or_default(),
+                        false => r[i].styled(bar),
+                    })
                     .collect(),
             );
-            rows.extend(name.map(|more| {
-                let mut line = vec![String::new(); shown.len()];
-                line[0] = more;
-                line
+            rows.extend(parts.map(|more| {
+                shown
+                    .iter()
+                    .map(|&i| {
+                        if i == self.wraps {
+                            more.clone()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .collect()
             }));
         }
         let widths: Vec<usize> = shown
@@ -296,6 +312,7 @@ mod tests {
 
     fn table(names: &[&str]) -> Table {
         Table {
+            wraps: 0,
             columns: vec![
                 Column::left("PROJECT"),
                 Column::left("SHARE"),
