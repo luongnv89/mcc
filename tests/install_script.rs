@@ -294,6 +294,22 @@ fn falls_back_to_cargo_at_the_requested_tag_when_no_binary_exists() {
     assert_eq!(args[tag + 1], "v0.3.0", "{args:?}");
 }
 
+/// curl 8.14.1 with `--retry` exits 0 on a failed download, a 404 included.
+#[test]
+fn a_download_that_failed_with_exit_0_is_not_taken_for_a_binary() {
+    let fx = Fixture::new();
+    let path = fx.path_with_stub_cargo();
+    let curl = fx.root.path().join("stub-bin/curl");
+    fs::write(&curl, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = fx.run_with_path(Some(path), &[]);
+    let log = text(&out);
+    assert!(out.status.success(), "install.sh failed:\n{log}");
+    assert!(log.contains("building from source instead"), "{log}");
+    assert_eq!(fx.cargo_installs().len(), 1, "{log}");
+}
+
 #[test]
 fn from_source_uses_cargo_even_when_a_binary_exists() {
     let fx = Fixture::new();

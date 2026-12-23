@@ -75,6 +75,12 @@ sha256_of() {
   fi
 }
 
+# Downloads $1 to $2, over the protocol $proto only. With --retry, some curl
+# versions (8.14.1) exit 0 on a failed download, so the file must be there too.
+download() {
+  curl -fsSL --proto "$proto" --proto-redir '=https' --retry 2 -o "$2" "$1" 2>/dev/null && [ -s "$2" ]
+}
+
 # 2a. Prebuilt binary. Returns 1 (so the caller builds from source) when there
 # is no binary to download; exits on anything that looks like tampering.
 install_prebuilt() {
@@ -107,11 +113,11 @@ install_prebuilt() {
   trap "rm -rf '$tmp'" EXIT
 
   info "downloading $asset"
-  if ! curl -fsSL --proto "$proto" --proto-redir '=https' --retry 2 -o "$tmp/$asset" "$base/$asset" 2>/dev/null; then
+  if ! download "$base/$asset" "$tmp/$asset"; then
     info "no prebuilt binary for $target at $base"
     return 1
   fi
-  if ! curl -fsSL --proto "$proto" --proto-redir '=https' --retry 2 -o "$tmp/$asset.sha256" "$base/$asset.sha256" 2>/dev/null; then
+  if ! download "$base/$asset.sha256" "$tmp/$asset.sha256"; then
     fail "downloaded $asset but not its checksum ($asset.sha256)" "try again, or set MCC_FROM_SOURCE=1 to build with cargo"
   fi
 
