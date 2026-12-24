@@ -5,8 +5,9 @@ name: CI
 # keeps what a laptop cannot do:
 #   hooks       pull requests: both hook stages again, over the PR's diff, so
 #               a commit or push made with --no-verify is still checked
-#   test        pushes to main: the whole suite on clean Linux and macOS VMs;
-#               its caches are the ones pull requests restore
+#   test        pushes to main: the whole suite on a clean Linux VM; its
+#               caches are the ones pull requests restore. macOS is tested by
+#               the push hook on a Mac, and by release.yml for each release
 #   brew-audit  the Homebrew formula, on a clean macOS VM
 # Release builds are in release.yml.
 
@@ -97,16 +98,12 @@ jobs:
             pre-commit run --hook-stage "$stage" --from-ref "$base" --to-ref HEAD
           done
 
-  # The whole suite on the default branch, on both platforms mcc ships for.
-  # Pull requests restore the caches these runs save.
+  # The whole suite on the default branch, on Linux. Pull requests restore the
+  # caches these runs save.
   test:
-    name: test (${{ matrix.os }})
+    name: test
     if: github.event_name == 'push'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -117,18 +114,15 @@ jobs:
       - name: cargo test
         run: cargo test --locked
 
-      # The Linux leg also seeds the guard's pre-commit environments.
-      - if: runner.os == 'Linux'
-        uses: actions/setup-python@v7
+      # It also seeds the guard's pre-commit environments.
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - if: runner.os == 'Linux'
-        uses: actions/cache@v6
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ env.pythonLocation }}-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: Install the pre-commit environments
-        if: runner.os == 'Linux'
         run: pip install pre-commit && pre-commit install-hooks
 
   brew-audit:

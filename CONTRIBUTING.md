@@ -41,7 +41,7 @@ pre-commit run --all-files                         # the commit checks
 pre-commit run --all-files --hook-stage pre-push   # the tests and the end-to-end run
 ```
 
-Don't skip the hooks with `--no-verify`: CI (`.github/workflows/ci.yml`) runs both stages again over a pull request's diff. After a merge it runs `cargo test` on Linux and macOS, and `brew audit --strict` on `packaging/homebrew/mcc.rb` runs on pull requests and on `main`.
+Don't skip the hooks with `--no-verify`: CI (`.github/workflows/ci.yml`) runs both stages again over a pull request's diff. After a merge it runs `cargo test` on Linux, and `brew audit --strict` on `packaging/homebrew/mcc.rb` runs on pull requests and on `main`.
 
 The tests never touch your real `~/.claude`, rc files, or keychain, and never reach the network. The integration suite sets `MCC_HOME` to a temp dir, puts a fake `claude` script on `PATH`, points `MCC_SECURITY_BIN` at a fake `security` script, and points `MCC_USAGE_URL` at a refused loopback port or a local stub server. Keep new tests sandboxed the same way.
 
